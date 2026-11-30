@@ -27,7 +27,7 @@ import jax.numpy as jnp
 from jax.scipy.linalg import expm
 from functools import partial
 
-from OmegaQMC.utils import do_binning_analysis
+from OmegaQMC.utils import do_binning_analysis, stop_file_found
 from OmegaQMC.observables.energy import (
     local_energy_1body,
     local_energy_2body,
@@ -594,7 +594,7 @@ class _QEDAFQMCDriverGTO:
                  s=1.0, q0='auto', verbose=True,
                  chol_h5_path=None, chol_chunk_g=128,
                  use_qed_hf=True, proper_dse=True, trial=None,
-                 det_chunk_size=5):
+                 det_chunk_size=5, fname_stop="qed_afqmc.STOP"):
         """Prepare QED integrals and build the propagator.
 
         The trial wavefunction is a product ``|Φ_el⟩ ⊗ f(q)`` (Eq. 19 of
@@ -643,12 +643,17 @@ class _QEDAFQMCDriverGTO:
                 electronic trial is the CI expansion, and the photon trial
                 is the coherent state centred at ``trial['q0']`` (used when
                 ``q0='auto'``).
+            fname_stop: Soft-stop file, normally ``<prefix>.STOP``
+                from the factory.  Once it is created, the run stops
+                at the end of the current production block and the
+                file is removed.  None disables the check.
         """
         self.mf = mf
         self.dt = dt
         self.omega = float(omega)
         self.s = float(s)
         self.verbose = verbose
+        self.fname_stop = fname_stop
         self.chol_chunk_g = chol_chunk_g
         self.multidet = trial is not None
         self.det_chunk_size = int(det_chunk_size)
@@ -829,7 +834,9 @@ class _QEDAFQMCDriverGTO:
                 ``(nwalkers, nbasis, nbasis)`` VHS tensors.
 
         Returns:
-            dict with energy statistics and photon observables.
+            dict with energy statistics and photon observables, and
+            'stop_reason': 'num_blocks', or 'stop_file' if the
+            soft-stop file ``fname_stop`` ended the run early.
         """
         if rng_key is None:
             rng_key = jax.random.key(42)
@@ -882,6 +889,7 @@ class _QEDAFQMCDriverGTO:
 
         # Wall time between successive block records.
         t_prev = time.perf_counter()
+        stop_reason = 'num_blocks'
         for iblock in range(total_blocks):
             # On-device accumulators — reduces per-step
             # GPU↔CPU sync to one per block.
@@ -1006,6 +1014,17 @@ class _QEDAFQMCDriverGTO:
                       f"{t_now - t_prev:>16.6f}")
                 t_prev = t_now
 
+            # Soft stop: fname_stop ends the run after this
+            # production block.
+            if (iblock >= num_blocks_equil
+                    and stop_file_found(self.fname_stop)
+                    and iblock < total_blocks - 1):
+                stop_reason = 'stop_file'
+                if verbose:
+                    print(f"Found {self.fname_stop}: stopping after "
+                          f"block {iblock}")
+                break
+
         # Analyze results
         energy_blocks = np.array(energy_blocks)
         prod_energies = energy_blocks[num_blocks_equil:]
@@ -1046,6 +1065,7 @@ class _QEDAFQMCDriverGTO:
             'e_photon_mean': float(np.mean(e_ph_prod)),
             'q_mean_blocks': np.array(q_mean_blocks),
             'e_ph_blocks': np.array(e_ph_blocks),
+            'stop_reason': stop_reason,
         }
 
     def close(self):
@@ -1064,7 +1084,7 @@ def get_qed_afqmc_func(mf, omega, coupling_vec, dt=0.005, chol_cut=1e-5,
                        s=1.0, q0='auto', verbose=True,
                        chol_h5_path=None, chol_chunk_g=128,
                        use_qed_hf=True, proper_dse=True, trial=None,
-                       det_chunk_size=5):
+                       det_chunk_size=5, prefix='qed_afqmc'):
     """Create a reusable QED-AFQMC driver.
 
     By default the driver uses the cavity-relaxed QED-Hartree-Fock
@@ -1094,13 +1114,21 @@ def get_qed_afqmc_func(mf, omega, coupling_vec, dt=0.005, chol_cut=1e-5,
         trial: Multi-determinant QED-CASSCF trial dict from
             :func:`OmegaQMC.addons.qed_casscf.to_afqmc_trial`, or None
             (default) for the single-determinant QED-HF trial.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``.  Once
+            it is created, the run stops at the end of the current
+            production block and the file is removed.  Default
+            ``"qed_afqmc"``.
 
     Returns:
         _QEDAFQMCDriverGTO instance (callable).
     """
+    fname_stop = prefix + ".STOP"
     return _QEDAFQMCDriverGTO(mf, omega, coupling_vec, dt=dt,
-                           chol_cut=chol_cut, s=s, q0=q0, verbose=verbose,
-                           chol_h5_path=chol_h5_path,
-                           chol_chunk_g=chol_chunk_g,
-                           use_qed_hf=use_qed_hf, proper_dse=proper_dse,
-                           trial=trial, det_chunk_size=det_chunk_size)
+                              chol_cut=chol_cut, s=s, q0=q0,
+                              verbose=verbose,
+                              chol_h5_path=chol_h5_path,
+                              chol_chunk_g=chol_chunk_g,
+                              use_qed_hf=use_qed_hf,
+                              proper_dse=proper_dse, trial=trial,
+                              det_chunk_size=det_chunk_size,
+                              fname_stop=fname_stop)

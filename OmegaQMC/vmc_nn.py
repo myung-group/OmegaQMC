@@ -29,6 +29,7 @@ from .psi.nn.adapter import make_nn_log_psi
 from .constants import MIN_DIST_THRESHOLD
 from .utils import (
     do_binning_analysis,
+    stop_file_found,
     _make_sharding,
     parse_molecular_inspheres,
     _autotune_prod_walkers,
@@ -147,7 +148,7 @@ class _VMCDriverNN:
 
     def __init__(
         self, mol_info, config, init_key,
-        ofname_chkpt, ofname_grd,
+        ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=None, nn_dtype='float32', force_warp=None,
         backward='auto',
     ):
@@ -186,6 +187,7 @@ class _VMCDriverNN:
         self.n_nuc = n_nuc
         self.ofname_chkpt = ofname_chkpt
         self.ofname_grd = ofname_grd
+        self.fname_stop = fname_stop
 
         # --- PGCS fragment plumbing ---
         if mol_info.map_frag_symmops:
@@ -543,7 +545,13 @@ class _VMCDriverNN:
             Dict with keys ``'E_mean'``, ``'E_serr'``, ``'E_blocks'``,
             ``'E_neff'``, ``'sigma'`` (spread of the individual local
             energies), ``'n_samples'``, ``'samples_per_sec'``,
-            ``'num_steps_per_block'`` and ``'stop_reason'``.
+            ``'num_steps_per_block'`` and ``'stop_reason'``
+            (``'num_blocks'``, ``'target_stderr'``, ``'max_hours'``
+            or ``'stop_file'``).
+
+        Creating a file ``<prefix>.STOP`` stops the run cleanly at the
+        end of the current production block (``stop_reason`` is then
+        ``'stop_file'``); the file is removed.
         """
         if num_steps_per_block == 'auto' and max_hours is None:
             raise ValueError(
@@ -1044,7 +1052,11 @@ class _VMCDriverNN:
                     )
 
             # --- Early stops, checked after the block's gradient pass
-            # so the elapsed time includes it.
+            # so the elapsed time includes it.  The stop file goes
+            # first so that it is always consumed.
+            if stop_file_found(self.fname_stop) and blk < num_blocks:
+                stop_reason = 'stop_file'
+                break
             if (target_stderr is not None and blk >= min_blocks
                     and blk < num_blocks):
                 _, serr_now, _, _ = do_binning_analysis(
@@ -1159,7 +1171,9 @@ def get_vmc_nn_func(
         prefix: Stem used for output file names
             (``<prefix>.chk.h5``,
             ``<prefix>.grd.h5``).
-            Default is ``"vmc"``.
+            Default is ``"vmc"``.  A file ``<prefix>.STOP``,
+            once created, stops the run at the end of the
+            current production block and is then removed.
         symmop_list: Fragment symmetry operations to
             use for Point Group Correlated Sampling
             (PGCS).  ``None`` (default) disables PGCS;
@@ -1216,10 +1230,11 @@ def get_vmc_nn_func(
             prefix = prefix[:-len(s)]
     ofname_chkpt = prefix + ".chk.h5"
     ofname_grd = prefix + ".grd.h5"
+    fname_stop = prefix + ".STOP"
 
     return _VMCDriverNN(
         mol_info, config, init_key,
-        ofname_chkpt, ofname_grd,
+        ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=symmop_list, nn_dtype=nn_dtype,
         force_warp=force_warp, backward=backward,
     )

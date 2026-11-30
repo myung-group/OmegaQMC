@@ -38,7 +38,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .utils import Mole_custom, do_binning_analysis
+from .utils import Mole_custom, do_binning_analysis, stop_file_found
 from .psi.nn.qed_adapter import (
     make_qed_nn_log_psi,
     make_qed_nn_log_psi_n_aware,
@@ -112,8 +112,10 @@ class _QEDVMCDriverNN:
         complex_psi: bool = False,
         chiral_eps_y=None,
         chiral_handedness: int = 1,
+        fname_stop: str = "qed_vmc.STOP",
     ):
         self.mol_info = mol_info
+        self.fname_stop = fname_stop
         self.omega = float(omega)
         self.coupling_vec = jnp.asarray(coupling_vec, dtype=jnp.float64)
         self.nph_max = int(nph_max)
@@ -525,7 +527,14 @@ class _QEDVMCDriverNN:
             * with *complex_psi*: ``l_z_mean``, ``l_z_serr`` and
               ``l_z_blocks`` for ``<L_z>``;
             * with *dump_walker_positions*: ``walker_positions`` of
-              shape ``(num_blocks, num_walkers, n_elec, 3)``.
+              shape ``(num_blocks, num_walkers, n_elec, 3)``;
+            * ``stop_reason``: ``'num_blocks'``, or ``'stop_file'``
+              if the run was stopped early.
+
+        Creating the file ``fname_stop`` (``<prefix>.STOP``) stops the
+        run cleanly at the end of the current production block; the
+        statistics then cover the blocks run so far, and the file is
+        removed.
         """
         if isinstance(rng_key, int):
             rng_key = jax.random.key(rng_key)
@@ -547,6 +556,7 @@ class _QEDVMCDriverNN:
 
         params = self.params
         total_blocks = num_blocks_equil + num_blocks
+        stop_reason = 'num_blocks'
 
         for blk in range(total_blocks):
             block_E = []
@@ -608,6 +618,18 @@ class _QEDVMCDriverNN:
                     file=sys.stdout, flush=True,
                 )
 
+            # Soft stop: fname_stop ends the run after this
+            # production block.
+            if (blk >= num_blocks_equil
+                    and stop_file_found(self.fname_stop)
+                    and blk < total_blocks - 1):
+                stop_reason = 'stop_file'
+                if verbose:
+                    print(f"[QED-VMC] Found {self.fname_stop}: "
+                          f"stopping after block {blk + 1}",
+                          file=sys.stdout, flush=True)
+                break
+
         # Production statistics (skip equilibration blocks).
         prod_E = jnp.array(block_energies[num_blocks_equil:])
         prod_n = jnp.array(n_photon_means[num_blocks_equil:])
@@ -625,6 +647,7 @@ class _QEDVMCDriverNN:
                 accept_n_running / max(total_n_attempts, 1.0)
             ),
             "sigma_r_final": float(sigma_r),
+            "stop_reason": stop_reason,
         }
         if l_z_means:
             prod_lz = jnp.array(l_z_means[num_blocks_equil:])
@@ -652,6 +675,7 @@ def get_qed_vmc_nn_func(
     complex_psi: bool = False,
     chiral_eps_y=None,
     chiral_handedness: int = 1,
+    prefix: str = "qed_vmc",
 ) -> _QEDVMCDriverNN:
     """Construct a QED-VMC driver for a cavity-coupled molecule.
 
@@ -713,6 +737,9 @@ def get_qed_vmc_nn_func(
             Requires *complex_psi*.
         chiral_handedness: ``+1`` (sigma+) or ``-1`` (sigma-) for a chiral
             mode.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``; once
+            created, the run stops at the end of the current production
+            block and the file is removed.  Default ``"qed_vmc"``.
 
     Returns:
         A callable driver instance (use ``driver(rng_key, …)``).
@@ -725,6 +752,7 @@ def get_qed_vmc_nn_func(
     :func:`~OmegaQMC.qed_vmcopt_nn_sr.get_qed_vmcopt_nn_sr_func` to
     ``driver.params`` before calling it.
     """
+    fname_stop = prefix + ".STOP"
     return _QEDVMCDriverNN(
         mol_info, config, init_key,
         omega=omega, coupling_vec=coupling_vec,
@@ -735,4 +763,5 @@ def get_qed_vmc_nn_func(
         complex_psi=complex_psi,
         chiral_eps_y=chiral_eps_y,
         chiral_handedness=chiral_handedness,
+        fname_stop=fname_stop,
     )

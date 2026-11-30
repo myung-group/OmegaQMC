@@ -41,7 +41,8 @@ from .observables.ewald import (
     build_ewald_tables, ewald_pair_energy,
 )
 # EwaldTables,
-from .utils import do_binning_analysis, _make_sharding
+from .utils import (do_binning_analysis, _make_sharding,
+                    stop_file_found)
 
 
 TARGET_ACCEPTANCE_RATE = 0.5
@@ -62,6 +63,9 @@ class _VMCDriverNNHEG:
         ewald_n_recip: Reciprocal-space Ewald cutoff (integer units).
         ewald_eta: Ewald splitting parameter (default ``√π / L``).
         ofname_chkpt: Checkpoint path stem.
+        fname_stop: Soft-stop file; once created, the run stops at
+            the end of the current production block and the file is
+            removed.
     """
 
     def __init__(
@@ -73,6 +77,7 @@ class _VMCDriverNNHEG:
         ewald_n_recip: int = 6,
         ewald_eta: Optional[float] = None,
         ofname_chkpt: str = "heg_vmc.chk.h5",
+        fname_stop: str = "heg_vmc.STOP",
     ):
         self.config = config
         self.L = float(config.L)
@@ -81,6 +86,7 @@ class _VMCDriverNNHEG:
         self.nelec = self.n_up + self.n_down
         self.dim = int(getattr(config, 'dim', 3))
         self.ofname_chkpt = ofname_chkpt
+        self.fname_stop = fname_stop
 
         if self.dim == 3:
             self.lattice = make_cubic_lattice(self.L)
@@ -230,7 +236,9 @@ class _VMCDriverNNHEG:
 
         Returns:
             Dict with keys ``'E_mean'``, ``'E_serr'``,
-            ``'E_blocks'``, ``'E_per_elec_ha'``, ``'E_per_elec_ry'``.
+            ``'E_blocks'``, ``'E_per_elec_ha'``, ``'E_per_elec_ry'``
+            and ``'stop_reason'`` (``'num_blocks'``, or
+            ``'stop_file'`` if ``fname_stop`` ended the run early).
         """
         if isinstance(rng_key, int):
             rng_key = jax.random.key(rng_key)
@@ -328,6 +336,7 @@ class _VMCDriverNNHEG:
 
         E_blocks = []
         timestamp_prev = datetime.now()
+        stop_reason = 'num_blocks'
 
         for blk in range(1, num_blocks + 1):
             e_pot_steps, e_kin_steps = [], []
@@ -367,6 +376,14 @@ class _VMCDriverNNHEG:
                 )
             timestamp_prev = now
 
+            # Soft stop: fname_stop ends the run after this block.
+            if stop_file_found(self.fname_stop) and blk < num_blocks:
+                stop_reason = 'stop_file'
+                if verbose >= 1:
+                    print(f"# Found {self.fname_stop}: stopping after "
+                          f"block {blk}", file=fout)
+                break
+
         if not (fname_log is None or (isinstance(fname_log, str) and fname_log == "")):
             fout.close()
 
@@ -391,6 +408,7 @@ class _VMCDriverNNHEG:
             'E_blocks': E_blocks,
             'E_per_elec_ha': e_ha,
             'E_per_elec_ry': e_ry,
+            'stop_reason': stop_reason,
         }
 
 
@@ -409,7 +427,9 @@ def get_vmc_nn_heg_func(
         config: :class:`HEGConfig`.
         init_key: JAX PRNG key for parameter init.
         prefix: Output filename stem
-            (``<prefix>.chk.h5`` for checkpoints).
+            (``<prefix>.chk.h5`` for checkpoints).  A file
+            ``<prefix>.STOP``, once created, stops the run at the end
+            of the current production block and is then removed.
         ewald_n_real: Real-space Ewald cutoff (lattice units).
         ewald_n_recip: Reciprocal-space Ewald cutoff (integer units).
         ewald_eta: Ewald splitting parameter (default ``√π / L``).
@@ -420,12 +440,14 @@ def get_vmc_nn_heg_func(
     if prefix.endswith(".chk.h5"):
         prefix = prefix[:-len(".chk.h5")]
     ofname_chkpt = prefix + ".chk.h5"
+    fname_stop = prefix + ".STOP"
     return _VMCDriverNNHEG(
         config, init_key,
         ewald_n_real=ewald_n_real,
         ewald_n_recip=ewald_n_recip,
         ewald_eta=ewald_eta,
         ofname_chkpt=ofname_chkpt,
+        fname_stop=fname_stop,
     )
 
 
@@ -447,6 +469,7 @@ class _VMCDriverNNHEG_Twist:
         kappa: Twist ``(3,)`` in fractional coordinates
             ``[-0.5, 0.5)``.  Default ``(0, 0, 0)``.
         ewald_*: as :class:`_VMCDriverNNHEG`.
+        fname_stop: as :class:`_VMCDriverNNHEG`.
     """
 
     def __init__(
@@ -458,6 +481,7 @@ class _VMCDriverNNHEG_Twist:
         ewald_n_real: int = 3,
         ewald_n_recip: int = 6,
         ewald_eta: Optional[float] = None,
+        fname_stop: str = "heg_vmc.STOP",
     ):
         self.config = config
         self.L = float(config.L)
@@ -466,6 +490,7 @@ class _VMCDriverNNHEG_Twist:
         self.nelec = self.n_up + self.n_down
         self.dim = int(getattr(config, 'dim', 3))
         self.kappa = tuple(float(x) for x in kappa)
+        self.fname_stop = fname_stop
 
         if self.dim == 3:
             self.lattice = make_cubic_lattice(self.L)
@@ -593,7 +618,8 @@ class _VMCDriverNNHEG_Twist:
     ):
         """Run VMC at the fixed twist ``κ`` stored on this driver.
 
-        Same per-block logging / binning analysis as the real driver.
+        Same per-block logging / binning analysis, soft stop and
+        ``'stop_reason'`` result entry as the real driver.
         """
         if isinstance(rng_key, int):
             rng_key = jax.random.key(rng_key)
@@ -661,6 +687,7 @@ class _VMCDriverNNHEG_Twist:
 
         E_blocks = []
         timestamp_prev = datetime.now()
+        stop_reason = 'num_blocks'
 
         for blk in range(1, num_blocks + 1):
             e_pot_steps, e_kin_steps = [], []
@@ -699,6 +726,14 @@ class _VMCDriverNNHEG_Twist:
                 )
             timestamp_prev = now
 
+            # Soft stop: fname_stop ends the run after this block.
+            if stop_file_found(self.fname_stop) and blk < num_blocks:
+                stop_reason = 'stop_file'
+                if verbose >= 1:
+                    print(f"# Found {self.fname_stop}: stopping after "
+                          f"block {blk}", file=fout)
+                break
+
         if not (fname_log is None or (isinstance(fname_log, str) and fname_log == "")):
             fout.close()
 
@@ -725,6 +760,7 @@ class _VMCDriverNNHEG_Twist:
             'E_per_elec_ha': e_ha,
             'E_per_elec_ry': e_ry,
             'kappa': self.kappa,
+            'stop_reason': stop_reason,
         }
 
 
@@ -732,6 +768,7 @@ def get_vmc_nn_heg_twist_func(
     config: HEGConfig,
     init_key,
     *,
+    prefix: str = "heg_vmc",
     kappa=(0.0, 0.0, 0.0),
     ewald_n_real: int = 3,
     ewald_n_recip: int = 6,
@@ -742,18 +779,23 @@ def get_vmc_nn_heg_twist_func(
     Args:
         config: :class:`HEGConfig`.
         init_key: JAX PRNG key for parameter init.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``; once
+            created, the run stops at the end of the current
+            production block and the file is removed.
         kappa: Twist angle ``(3,)`` in fractional coordinates.
         ewald_*: as :func:`get_vmc_nn_heg_func`.
 
     Returns:
         :class:`_VMCDriverNNHEG_Twist` instance.
     """
+    fname_stop = prefix + ".STOP"
     return _VMCDriverNNHEG_Twist(
         config, init_key,
         kappa=kappa,
         ewald_n_real=ewald_n_real,
         ewald_n_recip=ewald_n_recip,
         ewald_eta=ewald_eta,
+        fname_stop=fname_stop,
     )
 
 
@@ -765,6 +807,7 @@ def run_twist_averaged_heg(
     config: HEGConfig,
     init_key,
     *,
+    prefix: str = "heg_vmc",
     trained_params_real=None,
     n_twists: int = 4,
     twists=None,
@@ -796,6 +839,10 @@ def run_twist_averaged_heg(
             ansatz (envelope init is deterministic given the twist;
             this key seeds the Jastrow re-init that is then
             overwritten by the transferred trained parameters).
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``.  Once
+            created, it stops the current twist at the end of its
+            current production block and ends the sweep there; the
+            average is then over the twists run so far.
         trained_params_real: Params pytree from
             :class:`~OmegaQMC.vmcopt_nn_heg._VMCOptDriverNNHEG_Adam` or
             similar.  Its ``jastrow`` subtree is grafted into every
@@ -819,7 +866,8 @@ def run_twist_averaged_heg(
           * ``E_mean_ha`` — twist-averaged energy (Ha).
           * ``E_serr_ha`` — statistical error (Ha).
           * ``E_per_elec_ha`` / ``E_per_elec_ry`` — per electron.
-          * ``twists`` — ``(N_tw, 3)`` array used.
+          * ``twists`` — ``(N_tw, 3)`` array used (only the twists
+            run, if the stop file ended the sweep).
           * ``energies_per_twist`` / ``errors_per_twist`` — raw data.
     """
     dim = int(getattr(config, 'dim', 3))
@@ -866,6 +914,7 @@ def run_twist_averaged_heg(
             file=fout,
         )
 
+    fname_stop = prefix + ".STOP"
     rng = jax.random.key(eval_seed)
     for i, kappa in enumerate(twists):
         drv = _VMCDriverNNHEG_Twist(
@@ -874,6 +923,7 @@ def run_twist_averaged_heg(
             ewald_n_real=ewald_n_real,
             ewald_n_recip=ewald_n_recip,
             ewald_eta=ewald_eta,
+            fname_stop=fname_stop,
         )
 
         if trained_params_real is not None:
@@ -909,6 +959,17 @@ def run_twist_averaged_heg(
                 f"{2.0 * energies[i] / N:>14.6f}",
                 file=fout,
             )
+
+        # The stop file ended this twist early: end the sweep too.
+        if result['stop_reason'] == 'stop_file':
+            n_twists = i + 1
+            twists = twists[:n_twists]
+            energies = energies[:n_twists]
+            errors = errors[:n_twists]
+            if verbose >= 1:
+                print(f"# Found {fname_stop}: sweep stopped after "
+                      f"{n_twists} twists", file=fout)
+            break
 
     e_mean = float(np.mean(energies))
     e_serr = float(np.sqrt(np.sum(errors ** 2)) / n_twists)

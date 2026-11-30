@@ -20,7 +20,7 @@ import jax
 import jax.numpy as jnp
 from functools import partial
 
-from OmegaQMC.utils import do_binning_analysis
+from OmegaQMC.utils import do_binning_analysis, stop_file_found
 from jax.scipy.linalg import expm
 
 from OmegaQMC.afqmc_gto import (
@@ -483,7 +483,7 @@ class _AFQMCDriverPWHEG:
     """
 
     def __init__(self, system, dt=0.005, include_coulomb=True,
-                 verbose=True):
+                 verbose=True, fname_stop="afqmc_3deg.STOP"):
         """Prepare integrals and build the propagator.
 
         Args:
@@ -491,11 +491,16 @@ class _AFQMCDriverPWHEG:
             dt: Imaginary time step.
             include_coulomb: Whether to include e-e Coulomb interaction.
             verbose: Print progress.
+            fname_stop: Soft-stop file, normally ``<prefix>.STOP``
+                from the factory.  Once it is created, the run stops
+                at the end of the current production block and the
+                file is removed.  None disables the check.
         """
         self.system = system
         self.dt = dt
         self.include_coulomb = include_coulomb
         self.verbose = verbose
+        self.fname_stop = fname_stop
 
         if verbose:
             print("Preparing 3DEG AFQMC integrals...")
@@ -640,7 +645,9 @@ class _AFQMCDriverPWHEG:
             fname_log: Log file path. If None or "", prints to stdout.
 
         Returns:
-            dict with energy statistics.
+            dict with energy statistics, and 'stop_reason':
+            'num_blocks', or 'stop_file' if the soft-stop file
+            ``fname_stop`` ended the run early.
         """
         if rng_key is None:
             rng_key = jax.random.key(42)
@@ -703,6 +710,7 @@ class _AFQMCDriverPWHEG:
 
         # Wall time between successive block records.
         t_prev = time.perf_counter()
+        stop_reason = 'num_blocks'
         for iblock in range(total_blocks):
             # On-device accumulators — reduces per-step
             # GPU↔CPU sync to one per block.
@@ -793,6 +801,17 @@ class _AFQMCDriverPWHEG:
                       f"{t_now - t_prev:>16.6f}", file=fout)
                 t_prev = t_now
 
+            # Soft stop: fname_stop ends the run after this
+            # production block.
+            if (iblock >= num_blocks_equil
+                    and stop_file_found(self.fname_stop)
+                    and iblock < total_blocks - 1):
+                stop_reason = 'stop_file'
+                if verbose:
+                    print(f"Found {self.fname_stop}: stopping after "
+                          f"block {iblock}", file=fout)
+                break
+
         # Analyze results
         energy_blocks = np.array(energy_blocks)
         prod_energies = energy_blocks[num_blocks_equil:]
@@ -827,6 +846,7 @@ class _AFQMCDriverPWHEG:
             'e_trial': self.e_trial,
             'e_per_elec_ha': e_per_elec_ha,
             'e_per_elec_ry': e_per_elec_ry,
+            'stop_reason': stop_reason,
         }
 
 
@@ -946,7 +966,7 @@ def _propagate_3deg_walkers(phia, phib, weights, overlap, e_hybrid,
 
 
 def get_afqmc_3deg_func(system, dt=0.005, include_coulomb=True,
-                         verbose=True):
+                         verbose=True, prefix='afqmc_3deg'):
     """Create a reusable AFQMC driver for the 3DEG.
 
     Args:
@@ -954,13 +974,18 @@ def get_afqmc_3deg_func(system, dt=0.005, include_coulomb=True,
         dt: Imaginary time step.
         include_coulomb: Whether to include e-e Coulomb interaction.
         verbose: Print progress.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``.  Once
+            it is created, the run stops at the end of the current
+            production block and the file is removed.  Default
+            ``"afqmc_3deg"``.
 
     Returns:
         _AFQMCDriverPWHEG instance (callable).
     """
+    fname_stop = prefix + ".STOP"
     return _AFQMCDriverPWHEG(system, dt=dt,
                              include_coulomb=include_coulomb,
-                             verbose=verbose)
+                             verbose=verbose, fname_stop=fname_stop)
 
 
 # ===================================================================
@@ -1004,7 +1029,7 @@ def _build_twisted_system_3d(base_system, kappa):
 def run_twist_averaged_afqmc_3deg(
         base_system, n_twists=20, dt=0.005,
         num_walkers=100, num_blocks=50, num_steps_per_block=25,
-        num_blocks_equil=10, verbose=True):
+        num_blocks_equil=10, verbose=True, prefix='afqmc_3deg'):
     """Run twist-averaged AFQMC for the 3DEG.
 
     For each twist angle: builds a twisted system, runs AFQMC, and
@@ -1019,6 +1044,10 @@ def run_twist_averaged_afqmc_3deg(
         num_steps_per_block: Steps per block.
         num_blocks_equil: Equilibration blocks per twist.
         verbose: Print per-twist progress.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``.  Once
+            created, it stops the current twist at the end of its
+            current production block and ends the sweep there; the
+            average is then over the twists run so far.
 
     Returns:
         dict with twist-averaged results.
@@ -1038,7 +1067,8 @@ def run_twist_averaged_afqmc_3deg(
                   f"{kappa[2]:.4f})")
 
         driver = get_afqmc_3deg_func(
-            system_tw, dt=dt, include_coulomb=True, verbose=False)
+            system_tw, dt=dt, include_coulomb=True, verbose=False,
+            prefix=prefix)
 
         result = driver(
             num_walkers=num_walkers,
@@ -1056,6 +1086,18 @@ def run_twist_averaged_afqmc_3deg(
             str_report += f"E_HF={e_trial_arr[i]:.8f} "
             str_report += f"E_corr={e_arr[i]-e_trial_arr[i]:.8f}"
             print(str_report)
+
+        # The stop file ended this twist early: end the sweep too.
+        if result['stop_reason'] == 'stop_file':
+            n_twists = i + 1
+            twists = twists[:n_twists]
+            e_arr = e_arr[:n_twists]
+            e_err_arr = e_err_arr[:n_twists]
+            e_trial_arr = e_trial_arr[:n_twists]
+            if verbose:
+                print(f"Found {prefix}.STOP: sweep stopped after "
+                      f"{n_twists} twists")
+            break
 
     N_elec = base_system['N_elec']
     e_mean = float(np.mean(e_arr))

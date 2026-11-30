@@ -20,7 +20,8 @@ from .utils import (parse_molecular_inspheres,
                     Mole_custom,
                     _length_in_au,
                     do_binning_analysis,
-                    _make_sharding)
+                    _make_sharding,
+                    stop_file_found)
 from .gpu_memory import (MemoryPlan, GiB, allocator_config,
                          compile_with_memory_stats, device_budget_bytes,
                          gpu_devices, physical_gpu, query_gpus,
@@ -676,7 +677,7 @@ class _VMCDriverGTO:
     def __init__(self, mf, params_corr, params_cusp, mo_relax,
                  nuc_crds, frag_transform_data, single_frag_combos,
                  frag_symmops, frag_ops_sets, frag_ids,
-                 ofname_chkpt, ofname_grd, timestamp_init,
+                 ofname_chkpt, ofname_grd, fname_stop, timestamp_init,
                  gr_scheme='scheme1',
                  force_estimator='simple',
                  force_warp='swct',
@@ -696,6 +697,7 @@ class _VMCDriverGTO:
         self.frag_ids = frag_ids
         self.ofname_chkpt = ofname_chkpt
         self.ofname_grd = ofname_grd
+        self.fname_stop = fname_stop
         self.timestamp_init = timestamp_init
 
         # Unpack frag_transform_data
@@ -1248,6 +1250,10 @@ class _VMCDriverGTO:
         (energies / walker snapshots) and, when *compute_gradients* is
         ``True``, ``<prefix>.grd.h5`` (gradient data).
 
+        Creating a file ``<prefix>.STOP`` stops the run cleanly at the
+        end of the current production block; the results so far are
+        written as usual and the file is removed.
+
         Parameters
         ----------
         rng_key : int or jnp.ndarray
@@ -1580,6 +1586,13 @@ class _VMCDriverGTO:
 
             timestamp_prev = timestamp_curr
 
+            # Soft stop: <prefix>.STOP ends the run after this block.
+            if (stop_file_found(self.fname_stop)
+                    and block_cnt < block_cnt_start + num_blocks - 1):
+                print(f"ℹ️\tFound {self.fname_stop}: stopping after "
+                      f"block {block_cnt}")
+                break
+
         if not (fname_log is None
                 or (isinstance(fname_log, str) and fname_log == "")):
             fout.close()
@@ -1672,6 +1685,8 @@ def get_vmc_gto_func(mf,
     prefix : str, optional
         Stem used for output file names (``<prefix>.chk.h5``,
         ``<prefix>.grd.h5``, ``<prefix>.log``).  Default is ``"vmc"``.
+        A file ``<prefix>.STOP``, once created, stops the run at the
+        end of the current production block and is then removed.
     symmop_list : str, list of str, dict mapping int to list of str, or None
         Point-group symmetry operations to use for correlated sampling.
         ``None`` (default) applies only the identity ``"E"`` (no correlated
@@ -1732,6 +1747,7 @@ def get_vmc_gto_func(mf,
             prefix = prefix[:-len(s)]
     ofname_chkpt = prefix + ".chk.h5"
     ofname_grd = prefix + ".grd.h5"
+    fname_stop = prefix + ".STOP"
 
     if trial is not None and mo_relax:
         warnings.warn(
@@ -1756,7 +1772,7 @@ def get_vmc_gto_func(mf,
                          nuc_crds, frag_transform_data,
                          single_frag_combos,
                          frag_symmops, frag_ops_sets, frag_ids,
-                         ofname_chkpt, ofname_grd,
+                         ofname_chkpt, ofname_grd, fname_stop,
                          timestamp_init,
                          gr_scheme=gr_scheme,
                          force_estimator=force_estimator,

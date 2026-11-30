@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 
 from OmegaQMC.integrals import half_rotate_cholesky_multidet
-from OmegaQMC.utils import do_binning_analysis
+from OmegaQMC.utils import do_binning_analysis, stop_file_found
 
 from OmegaQMC.afqmc_gto import (
     WEIGHT_CLIP_FRACTION,
@@ -90,7 +90,8 @@ class _AFQMCDriverGTO_EStream(_AFQMCDriverGTO):
     Overrides only the block-end energy path and the walker-chunk
     default in :meth:`__call__`.  There is no factory function:
     construct it directly with the arguments of
-    :func:`~OmegaQMC.afqmc_gto.get_afqmc_func`, plus *e_chunk_g*.
+    :func:`~OmegaQMC.afqmc_gto.get_afqmc_func`, plus *e_chunk_g*,
+    and with *fname_stop* (``<prefix>.STOP``) in place of *prefix*.
     It is a drop-in replacement for the default driver and should
     reproduce its energies; only the peak memory differs.
 
@@ -110,11 +111,13 @@ class _AFQMCDriverGTO_EStream(_AFQMCDriverGTO):
 
     def __init__(self, mf, dt=0.005, chol_cut=1e-5, verbose=True,
                  trial=None, chol_h5_path=None, chol_chunk_g=128,
-                 det_chunk_size=5, e_chunk_g=16):
+                 det_chunk_size=5, e_chunk_g=16,
+                 fname_stop="afqmc.STOP"):
         super().__init__(
             mf, dt=dt, chol_cut=chol_cut, verbose=verbose,
             trial=trial, chol_h5_path=chol_h5_path,
             chol_chunk_g=chol_chunk_g, det_chunk_size=det_chunk_size,
+            fname_stop=fname_stop,
         )
         self.e_chunk_g = e_chunk_g
         # Precontract h1e with the trial(s) for the streamed
@@ -239,6 +242,7 @@ class _AFQMCDriverGTO_EStream(_AFQMCDriverGTO):
         # Wall time between successive block records (the block's
         # float() host syncs make it the full block cost).
         t_prev = time.perf_counter()
+        stop_reason = 'num_blocks'
         for iblock in range(total_blocks):
             acc_weight = jnp.zeros((), dtype=jnp.float64)
             acc_ehybrid = jnp.zeros((), dtype=jnp.float64)
@@ -345,6 +349,17 @@ class _AFQMCDriverGTO_EStream(_AFQMCDriverGTO):
                       f"{t_now - t_prev:>16.6f}", file=fout)
                 t_prev = t_now
 
+            # Soft stop: fname_stop ends the run after this
+            # production block.
+            if (iblock >= num_blocks_equil
+                    and stop_file_found(self.fname_stop)
+                    and iblock < total_blocks - 1):
+                stop_reason = 'stop_file'
+                if verbose:
+                    print(f"Found {self.fname_stop}: stopping after "
+                          f"block {iblock}", file=fout)
+                break
+
         energy_blocks = np.array(energy_blocks)
         prod_energies = energy_blocks[num_blocks_equil:]
 
@@ -371,4 +386,5 @@ class _AFQMCDriverGTO_EStream(_AFQMCDriverGTO):
             'energy_std': float(e_std),
             'kappa': float(kappa),
             'ehf': float(self.mf.e_tot),
+            'stop_reason': stop_reason,
         }

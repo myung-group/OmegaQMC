@@ -15,6 +15,32 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 # from jax import lax
 
 
+def stop_file_found(fname_stop):
+    """Check for a soft-stop file, removing it if present.
+
+    The VMC and AFQMC drivers call this at the end of every
+    production block, with ``fname_stop = <prefix>.STOP``.  Creating
+    that file (e.g. ``touch <prefix>.STOP``) stops the run cleanly
+    after the current block, as in QMCPACK.  The file is deleted on
+    detection so that it does not stop a restarted run.  The check
+    is one ``stat`` call, sub-microsecond on a local filesystem.
+
+    Args:
+        fname_stop: Path of the stop file, or ``None`` to disable
+            the check.
+
+    Returns:
+        ``True`` if the file existed (it has now been removed).
+    """
+    if not fname_stop or not os.path.exists(fname_stop):
+        return False
+    try:
+        os.remove(fname_stop)
+    except FileNotFoundError:
+        pass
+    return True
+
+
 def equilibration_length(x, tail=0.5, bounces=2):
     """Deterministic estimate of a time series' equilibration length.
 

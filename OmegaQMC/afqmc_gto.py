@@ -28,7 +28,7 @@ from functools import partial
 
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from OmegaQMC.utils import do_binning_analysis
+from OmegaQMC.utils import do_binning_analysis, stop_file_found
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -1042,7 +1042,8 @@ class _AFQMCDriverGTO:
     def __init__(self, mf, dt=0.005, chol_cut=1e-5, verbose=True,
                  trial=None, chol_h5_path=None, chol_chunk_g=128,
                  det_chunk_size=5, multidet_method='explicit',
-                 integrals=None, e_hf=None, eshift0=None):
+                 integrals=None, e_hf=None, eshift0=None,
+                 fname_stop="afqmc.STOP"):
         """Prepare integrals and build the propagator.
 
         Args:
@@ -1092,6 +1093,10 @@ class _AFQMCDriverGTO:
             eshift0: Default initial energy shift for :meth:`__call__`,
                 given as a total energy (e.g. E_HF). None keeps the
                 original initialisation eshift = 0.
+            fname_stop: Soft-stop file, normally ``<prefix>.STOP``
+                from the factory.  Once it is created, the run stops
+                at the end of the current production block and the
+                file is removed.  None disables the check.
         """
         if multidet_method not in ('explicit', 'wick'):
             raise ValueError(
@@ -1099,6 +1104,7 @@ class _AFQMCDriverGTO:
         self.mf = mf
         self.dt = dt
         self.verbose = verbose
+        self.fname_stop = fname_stop
         self.multidet = trial is not None
         self.chol_chunk_g = chol_chunk_g
         self.det_chunk_size = det_chunk_size
@@ -1297,6 +1303,9 @@ class _AFQMCDriverGTO:
                 'energy_std': Standard deviation.
                 'kappa': Integrated autocorrelation time.
                 'ehf': Hartree-Fock energy for comparison.
+                'stop_reason': 'num_blocks', or 'stop_file' if the
+                    soft-stop file ``fname_stop`` ended the run early
+                    (the statistics then cover the blocks run so far).
         """
         if rng_key is None:
             rng_key = jax.random.key(42)
@@ -1380,6 +1389,7 @@ class _AFQMCDriverGTO:
         # Wall time between successive block records (the block's
         # float() host syncs make it the full block cost).
         t_prev = time.perf_counter()
+        stop_reason = 'num_blocks'
         for iblock in range(total_blocks):
             acc_weight = jnp.zeros((), dtype=jnp.float64)
             acc_ehybrid = jnp.zeros((), dtype=jnp.float64)
@@ -1513,6 +1523,17 @@ class _AFQMCDriverGTO:
                       f"{t_now - t_prev:>16.6f}", file=fout)
                 t_prev = t_now
 
+            # Soft stop: fname_stop ends the run after this
+            # production block.
+            if (iblock >= num_blocks_equil
+                    and stop_file_found(self.fname_stop)
+                    and iblock < total_blocks - 1):
+                stop_reason = 'stop_file'
+                if verbose:
+                    print(f"Found {self.fname_stop}: stopping after "
+                          f"block {iblock}", file=fout)
+                break
+
         # Analyze results
         energy_blocks = np.array(energy_blocks)
         prod_energies = energy_blocks[num_blocks_equil:]
@@ -1539,6 +1560,7 @@ class _AFQMCDriverGTO:
             'energy_std': float(e_std),
             'kappa': float(kappa),
             'ehf': self.ehf,
+            'stop_reason': stop_reason,
         }
         if local_energy_cap:
             out['local_energy_cap_bound'] = ebound
@@ -1559,7 +1581,8 @@ class _AFQMCDriverGTO:
 
 def get_afqmc_func(mf, dt=0.005, chol_cut=1e-5, verbose=True,
                    trial=None, chol_h5_path=None, chol_chunk_g=128,
-                   det_chunk_size=5, multidet_method='explicit'):
+                   det_chunk_size=5, multidet_method='explicit',
+                   prefix='afqmc'):
     """Create a reusable AFQMC driver.
 
     Args:
@@ -1578,22 +1601,29 @@ def get_afqmc_func(mf, dt=0.005, chol_cut=1e-5, verbose=True,
             multi-det estimator (lower = less memory).
         multidet_method: 'explicit' (default) or 'wick' (generalized
             Wick's theorem) for multi-det trials.
+        prefix: Stem of the soft-stop file ``<prefix>.STOP``.  Once
+            it is created, the run stops at the end of the current
+            production block and the file is removed.  Default
+            ``"afqmc"``.
 
     Returns:
         _AFQMCDriverGTO instance (callable).
     """
+    fname_stop = prefix + ".STOP"
     return _AFQMCDriverGTO(mf, dt=dt, chol_cut=chol_cut, verbose=verbose,
-                        trial=trial, chol_h5_path=chol_h5_path,
-                        chol_chunk_g=chol_chunk_g,
-                        det_chunk_size=det_chunk_size,
-                        multidet_method=multidet_method)
+                           trial=trial, chol_h5_path=chol_h5_path,
+                           chol_chunk_g=chol_chunk_g,
+                           det_chunk_size=det_chunk_size,
+                           multidet_method=multidet_method,
+                           fname_stop=fname_stop)
 
 
 def get_afqmc_func_from_integrals(h1, chol, ecore, nelec, mo_coeff=None,
                                   e_hf=None, dt=0.005, trial=None,
                                   eshift0=None, verbose=True,
                                   chol_chunk_g=128, det_chunk_size=5,
-                                  multidet_method='explicit'):
+                                  multidet_method='explicit',
+                                  prefix='afqmc'):
     """Create a reusable AFQMC driver from Hamiltonian arrays.
 
     For Hamiltonians not tied to a PySCF ``mf``, e.g. an active space
@@ -1615,7 +1645,7 @@ def get_afqmc_func_from_integrals(h1, chol, ecore, nelec, mo_coeff=None,
         eshift0: Default initial energy shift as a total energy
             (e.g. E_HF); None keeps eshift = 0.
         verbose: Print progress.
-        chol_chunk_g, det_chunk_size, multidet_method: As in
+        chol_chunk_g, det_chunk_size, multidet_method, prefix: As in
             :func:`get_afqmc_func`.
 
     Returns:
@@ -1623,9 +1653,10 @@ def get_afqmc_func_from_integrals(h1, chol, ecore, nelec, mo_coeff=None,
     """
     integrals = prepare_afqmc_integrals_from_arrays(
         h1, chol, ecore, nelec, mo_coeff=mo_coeff)
+    fname_stop = prefix + ".STOP"
     return _AFQMCDriverGTO(None, dt=dt, verbose=verbose, trial=trial,
                            chol_chunk_g=chol_chunk_g,
                            det_chunk_size=det_chunk_size,
                            multidet_method=multidet_method,
                            integrals=integrals, e_hf=e_hf,
-                           eshift0=eshift0)
+                           eshift0=eshift0, fname_stop=fname_stop)
