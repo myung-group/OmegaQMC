@@ -1925,10 +1925,11 @@ def _sum_rule_weighting(corr, n_bins):
 
 
 def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
-                             n_bins=None, return_info=False):
+                             n_bins=None, return_info=False,
+                             rotational=False):
     """Project a force/gradient estimate onto the translational
-    sum rule via constrained generalized least squares (Lagrange
-    multipliers).
+    sum rule (and, optionally, the rotational one) via constrained
+    generalized least squares (Lagrange multipliers).
 
     The exact forces of an isolated molecule obey
 
@@ -1960,6 +1961,13 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
     constraining ``tau = 0`` would bias the forces.  The torque about
     *ref* is instead reported, with its propagated error, as a
     diagnostic (``info['net_err']``).
+
+    With *rotational*, ``C`` is the full 6 x 3N matrix and the torque
+    about *ref* is constrained to zero as well.  This is unbiased
+    only when the estimand is rotation-covariant, i.e. for forces
+    with the CPHF orbital response (``mo_relax=True`` in
+    :func:`OmegaQMC.vmc_gto.get_vmc_gto_func`); for a linear molecule
+    the axial torque row vanishes and the pseudo-inverse drops it.
 
     The error is propagated as ``(I - P) V (I - P)^T``.  Without
     *corr*, ``V = W = Sigma = diag(grd_err**2)`` (independent
@@ -2011,11 +2019,15 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
     return_info : bool, optional
         Also return a dict with the weighting used and the
         propagated covariance.
+    rotational : bool, optional
+        Also enforce the rotational sum rule (zero torque about
+        *ref*).  Default ``False``.
 
     Returns
     -------
     grd_proj : ndarray, shape (N, 3)
-        Gradient obeying the translational sum rule.
+        Gradient obeying the translational sum rule (and the
+        rotational one with *rotational*).
     grd_err_proj : ndarray, shape (N, 3)
         Propagated 1-sigma error of ``grd_proj``.
     info : dict
@@ -2035,7 +2047,7 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
     sigma2 = (grd_err.reshape(-1)) ** 2        # (3N,)
 
     C6 = _sum_rule_matrix(coords, ref)         # (6, 3N)
-    C = C6[:3]                                 # translational rows
+    C = C6 if rotational else C6[:3]           # constrained rows
 
     if corr is None:
         cov_in = np.diag(sigma2)
@@ -2044,9 +2056,9 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
         cov_in = sd[:, None] * np.asarray(corr, dtype=float) * sd
     use_full, weighting = _sum_rule_weighting(corr, n_bins)
 
-    # W C^T, (3N, 3), with W = V or W = Sigma
+    # W C^T, (3N, k), with W = V or W = Sigma and k = 3 or 6
     sc_t = cov_in @ C.T if use_full else sigma2[:, None] * C.T
-    csct = C @ sc_t                            # C W C^T, (3, 3)
+    csct = C @ sc_t                            # C W C^T, (k, k)
     csct_pinv = np.linalg.pinv(csct, rcond=1e-10)
     p = sc_t @ csct_pinv @ C                   # P = W C^T (..)^+ C
     m = np.eye(3 * n) - p                       # I - P
@@ -2076,18 +2088,23 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
 TORQUE_NSIGMA = 4.0
 
 
-def _torque_note(where, torque, dtau, nsigma=TORQUE_NSIGMA):
+def _torque_note(where, torque, dtau, nsigma=TORQUE_NSIGMA,
+                 mo_relax=False):
     """Flag a total torque that differs significantly from zero.
 
     The translational sum rule is exact, but the torque of a frozen-
     coefficient GTO trial is ``-dE_V/d theta`` at fixed MO
     coefficients (see :func:`_project_force_sum_rules`), which is
     nonzero unless the orbitals are stationary with respect to a
-    rotation.  A torque is therefore a diagnostic, never an error:
-    when some component exceeds *nsigma* times its (nonzero) error,
-    this issues a warning and returns the note for the log, else
-    returns ``None``.  *where* names the rows (e.g. ``"reference
-    state"``).
+    rotation.  With the CPHF orbital response (*mo_relax* ``True``,
+    the ``mo_relax`` attribute of the ``.grd.h5`` file) the orbitals
+    follow a rotation and the expected torque is zero, so a large
+    one points to an underestimated error or an estimator problem;
+    *mo_relax* ``None`` means the file does not record it.  A
+    torque is a diagnostic, never an error: when some component
+    exceeds *nsigma* times its (nonzero) error, this issues a
+    warning and returns the note for the log, else returns
+    ``None``.  *where* names the rows (e.g. ``"reference state"``).
     """
     torque = np.asarray(torque, dtype=float)
     dtau = np.asarray(dtau, dtype=float)
@@ -2095,12 +2112,27 @@ def _torque_note(where, torque, dtau, nsigma=TORQUE_NSIGMA):
         z = np.where(dtau > 0.0, np.abs(torque) / dtau, 0.0)
     if not np.any(z > nsigma):
         return None
-    note = (
-        f"Note: total torque of the {where} is {z.max():.1f} sigma"
-        " from zero; the orbitals are not stationary w.r.t. rotation"
-        " (frozen MO coefficients), so the torque is a diagnostic,"
-        " not a constraint"
-    )
+    head = (f"Note: total torque of the {where} is {z.max():.1f} sigma"
+            " from zero; ")
+    if mo_relax is None:
+        note = head + (
+            "the file does not record mo_relax, so whether the"
+            " orbitals follow a rotation is unknown; the torque is a"
+            " diagnostic, not a constraint"
+        )
+    elif mo_relax:
+        note = head + (
+            "with the CPHF orbital response (mo_relax=True) the"
+            " expected torque is zero, so check the error bars"
+            " (blocking) and the force estimator; the torque is a"
+            " diagnostic, not a constraint"
+        )
+    else:
+        note = head + (
+            "the orbitals are not stationary w.r.t. rotation"
+            " (frozen MO coefficients), so the torque is a"
+            " diagnostic, not a constraint"
+        )
     warnings.warn(note, stacklevel=3)
     return note
 
@@ -2312,6 +2344,7 @@ def postproc_h5_pgcs(
         equil_cutoff: int | str = 0,
         ess_min: float | None = CS_ESS_MIN,
         project_sum_rules: bool | str = "auto",
+        project_torque: bool = False,
 ) -> jnp.ndarray:
     """Post-process VMC gradient data to obtain \
 nuclear forces using PGCS.
@@ -2411,10 +2444,23 @@ nuclear forces using PGCS.
         always projects, ``False`` never does.  The log states which
         applied, and the covariance weighting of the projection.
         The per-state rows are governed by *project_states* alone.
-        The total torque about the center of mass is never
-        constrained; it is printed with its error, and a warning
-        flags one more than ``TORQUE_NSIGMA`` (4) sigma from zero
-        (see :func:`_torque_note`).
+        The total torque about the center of mass is not
+        constrained unless *project_torque* says so; it is printed
+        with its error, and a warning flags one more than
+        ``TORQUE_NSIGMA`` (4) sigma from zero (see
+        :func:`_torque_note`, whose note depends on the
+        ``mo_relax`` attribute of the ``.grd.h5`` file; a file
+        without it, written before it was recorded, gets a warning
+        and is treated as unknown).
+    project_torque : bool, optional
+        When ``True``, the projections chosen by *project_sum_rules*
+        and *project_states* also constrain the total torque about
+        the center of mass to zero (:func:`_project_force_sum_rules`
+        with ``rotational=True``).  That is unbiased only for forces
+        with the CPHF orbital response, so it is applied only when
+        the file records ``mo_relax=True``; otherwise a warning is
+        issued and the projection stays translational.  Default
+        ``False``.
 
     Returns
     -------
@@ -2580,6 +2626,32 @@ nuclear forces using PGCS.
                 + (f", weights = {warp_weights}"
                    if warp_weights is not None else "")
             )
+
+        # Whether the forces include the CPHF orbital response, which
+        # makes the expected total torque zero (absent in older
+        # files: unknown).
+        mo_relax = f.attrs.get('mo_relax', None)
+        if mo_relax is None:
+            warnings.warn(
+                f"{ofname_grd} does not record mo_relax (written"
+                " before it was recorded); the torque diagnostic"
+                " treats it as unknown",
+                stacklevel=2,
+            )
+        else:
+            mo_relax = bool(mo_relax)
+            print(f"Force estimator: mo_relax = {mo_relax}")
+        rotational = bool(project_torque) and mo_relax is True
+        if project_torque and not rotational:
+            warnings.warn(
+                "project_torque=True needs forces with the CPHF"
+                f" orbital response, but mo_relax = {mo_relax} in"
+                f" {ofname_grd}; projecting the translational sum"
+                " rule only",
+                stacklevel=2,
+            )
+        proj_kind = ("translational + rotational" if rotational
+                     else "translational only")
 
         # Identify combo labels from fragment_weights
         combo_labels = []
@@ -2942,7 +3014,8 @@ nuclear forces using PGCS.
             # ``all_state_results`` above and the returned
             # reference force stay unprojected, so neither the
             # fragment-wise average nor the return value is
-            # affected.  The torque is not constrained.
+            # affected.  The torque is constrained only with
+            # ``project_torque`` on an ``mo_relax=True`` file.
             proj_line = None
             if project_states and grd_block_series is not None:
                 coords_state = np.asarray(myMol.atom_coords())
@@ -2965,11 +3038,11 @@ nuclear forces using PGCS.
                         n_bins=(
                             len(grd_block_series) // state_bin_size
                         ),
-                        return_info=True,
+                        return_info=True, rotational=rotational,
                     )
                 )
                 proj_line = (
-                    "Sum-rule projection (translational only):"
+                    f"Sum-rule projection ({proj_kind}):"
                     f" weighting = {proj_info['weighting']}"
                 )
                 grd_tot_print = jnp.asarray(grd_tot_p)
@@ -3091,7 +3164,7 @@ nuclear forces using PGCS.
                     note = _torque_note(
                         "reference state" if state_label is None
                         else f"state {state_label}",
-                        torque_print, dtau_print,
+                        torque_print, dtau_print, mo_relax=mo_relax,
                     )
                     if note is not None:
                         fout.write(note + "\n")
@@ -3236,12 +3309,12 @@ nuclear forces using PGCS.
                 avg_grd_err_np = np.asarray(all_state_results[None][1])
                 avg_net_err = all_state_results[None][3]
                 proj_line = (
-                    "Sum-rule projection (translational only): skipped"
+                    f"Sum-rule projection ({proj_kind}): skipped"
                     " (every fragment is reference-only, so the"
                     " fragment average has no defect to repair); the"
                     " averaged rows are the reference rows"
                     if project_sum_rules == "auto" else
-                    "Sum-rule projection (translational only): disabled"
+                    f"Sum-rule projection ({proj_kind}): disabled"
                     " (project_sum_rules=False); the averaged rows are"
                     " the reference rows"
                 )
@@ -3251,12 +3324,12 @@ nuclear forces using PGCS.
                         avg_grd_tot_np, avg_grd_err_np,
                         coords_for_proj, com_for_proj,
                         corr=avg_corr, n_bins=avg_n_bins,
-                        return_info=True,
+                        return_info=True, rotational=rotational,
                     )
                 )
                 avg_net_err = proj_info['net_err']
                 proj_line = (
-                    "Sum-rule projection (translational only):"
+                    f"Sum-rule projection ({proj_kind}):"
                     f" weighting = {proj_info['weighting']}"
                 )
             else:
@@ -3267,7 +3340,7 @@ nuclear forces using PGCS.
                     coords_for_proj, com_for_proj,
                 )
                 proj_line = (
-                    "Sum-rule projection (translational only):"
+                    f"Sum-rule projection ({proj_kind}):"
                     " disabled (project_sum_rules=False)"
                 )
             print(proj_line, file=fout)
@@ -3375,6 +3448,7 @@ nuclear forces using PGCS.
                 )
                 note = _torque_note(
                     "fragment-wise average", avg_torque, avg_dtau,
+                    mo_relax=mo_relax,
                 )
                 if note is not None:
                     fout.write(note + "\n")

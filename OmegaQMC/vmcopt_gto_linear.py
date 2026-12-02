@@ -16,6 +16,7 @@ Reference: QMCPACK ``QMCFixedSampleLinearOptimize.cpp``,
 """
 
 import warnings
+import numpy as np
 import jax
 import jax.numpy as jnp
 from functools import partial
@@ -27,7 +28,7 @@ from .vmcopt_gto_irsgd import (
     _init_params_corr,
     _check_j2_cusps,
 )
-from .utils import _make_sharding
+from .utils import _make_sharding, binned_block_error
 
 
 # -----------------------------------------------------------
@@ -625,7 +626,13 @@ class _VMCOptDriverGTO_Linear:
         shift_i : float
             Identity shift for eigenvalue problem.
         shift_s : float
-            Overlap shift for eigenvalue problem.
+            Initial overlap shift for the eigenvalue problem; it
+            is divided by *shift_s_base* after an accepted update
+            (while above 0.01) and multiplied by it after a
+            rejected one.  To continue a chunked or restarted
+            optimization where it stopped, pass the
+            ``stats['shift_s']`` returned by the previous call.
+            Default 1.0.
         shift_s_base : float
             Multiplicative factor for shift adaptation.
         max_param_change : float
@@ -645,7 +652,16 @@ class _VMCOptDriverGTO_Linear:
         params_corr : dict
             Optimized parameters.
         stats : dict
-            Energy statistics.
+            ``'energy'``: the final energy evaluation (one block of
+            *num_steps_per_block* steps after re-equilibration), with
+            ``'mean'``; ``'stderr'``, binned over the serially
+            correlated walker-averaged steps by
+            :func:`OmegaQMC.utils.binned_block_error` (the error
+            assuming independent samples if there are fewer than
+            two bins); ``'stderr_naive'``, that independent-sample
+            error; and ``'bin_size'``, in steps.  ``'shift_s'``:
+            the overlap shift after the last epoch, to pass as
+            *shift_s* to a continuing call.
         """
         params_corr = _init_params_corr(params_corr_init)
         _check_j2_cusps(params_corr, self.eps)
@@ -655,7 +671,8 @@ class _VMCOptDriverGTO_Linear:
             warnings.warn(
                 "No Jastrow parameters to optimize."
             )
-            return params_corr, {'energy': {'mean': 0.0}}
+            return params_corr, {'energy': {'mean': 0.0},
+                                 'shift_s': shift_s}
 
         # Flatten params and build mask
         flat_params, treedef, shapes = \
@@ -1135,15 +1152,30 @@ class _VMCOptDriverGTO_Linear:
                 num_steps_per_block,
                 num_steps_decorr,
             )
+        # tw_energies: (num_steps_per_block, num_walkers).  The
+        # walkers are independent, but successive steps are not, so
+        # the error is binned over the walker-averaged step series.
         final_E = float(jnp.mean(tw_energies))
-        final_std = float(jnp.std(tw_energies))
-        neff = tw_energies.size
-        final_err = final_std / neff ** 0.5
+        final_err_naive = (float(jnp.std(tw_energies))
+                           / tw_energies.size ** 0.5)
+        e_steps = np.asarray(jnp.mean(tw_energies, axis=1))
+        final_err, bin_size = binned_block_error(e_steps)
+        final_err, bin_size = float(final_err), int(bin_size)
+        if not np.isfinite(final_err):
+            warnings.warn(
+                f"Only {e_steps.size} step(s) in the final energy"
+                " evaluation, too few to bin; its error assumes"
+                " independent samples",
+                stacklevel=2,
+            )
+            final_err, bin_size = final_err_naive, 1
 
         if verbose >= 1:
             print(
                 f"Final E = {final_E:.8f}"
                 f" +/- {final_err:.8f}"
+                f" (binned, {bin_size} steps per bin;"
+                f" {final_err_naive:.8f} if uncorrelated)"
             )
             print(f"Optimized params: {params_corr}")
 
@@ -1151,7 +1183,10 @@ class _VMCOptDriverGTO_Linear:
             'energy': {
                 'mean': final_E,
                 'stderr': final_err,
-            }
+                'stderr_naive': final_err_naive,
+                'bin_size': bin_size,
+            },
+            'shift_s': float(shift_s),
         }
 
 

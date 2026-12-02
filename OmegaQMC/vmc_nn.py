@@ -641,6 +641,10 @@ class _VMCDriverNN:
                 )
                 if self.force_warp is not None:
                     f.attrs['warp_weights'] = 'distance'
+                # No orbital response: the network parameters stay
+                # fixed as the nuclei move (read by postproc_h5_pgcs
+                # for the torque diagnostic).
+                f.attrs['mo_relax'] = False
                 f.create_dataset(
                     'grd_nn', data=grd_nn,
                 )

@@ -119,3 +119,36 @@ def test_pgcs_logs_gto(h2_run, tmp_path):
     np.testing.assert_allclose(tau[0, ::2], -tau[1, ::2], atol=1e-12)
     assert np.all(np.abs(net_lines(
         'Total torque (about center of mass, averaged)')) <= 1e-8)
+
+
+def test_mo_relax_recorded_and_read(h2_run, tmp_path):
+    import shutil
+    import warnings
+    import h5py
+    prefix, forces = h2_run
+    with h5py.File(prefix + '.grd.h5', 'r') as f:
+        assert bool(f.attrs['mo_relax']) is True     # the default
+
+    # project_torque on an mo_relax=True file constrains the torque.
+    flog = str(tmp_path / 'rot.log')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        vmc_forces(prefix=prefix, logfile=flog, project_sum_rules=True,
+                   project_torque=True)
+    with open(flog) as fh:
+        text = fh.read()
+    assert 'Sum-rule projection (translational + rotational)' in text
+
+    # A file written before mo_relax was recorded: a warning, the
+    # torque projection falls back to translational, same forces.
+    old = str(tmp_path / 'old')
+    shutil.copy(prefix + '.grd.h5', old + '.grd.h5')
+    with h5py.File(old + '.grd.h5', 'a') as f:
+        del f.attrs['mo_relax']
+    flog = str(tmp_path / 'old.log')
+    with pytest.warns(UserWarning, match='does not record mo_relax'):
+        forces_old, _ = vmc_forces(prefix=old, logfile=flog,
+                                   project_torque=True)
+    np.testing.assert_allclose(forces_old, forces, rtol=0, atol=0)
+    with open(flog) as fh:
+        assert 'Sum-rule projection (translational only)' in fh.read()

@@ -1274,13 +1274,15 @@ class _VMCDriverGTO:
             Number of leading blocks discarded as equilibration.  Default 100.
         mc_timestep : float, optional
             Gaussian proposal width for Metropolis moves (in Bohr).
-            Adjusted adaptively to reach ~50 % acceptance.  Default 0.1.
+            Adjusted adaptively to reach ~40 % acceptance.  Default 0.1.
         fname_log : str, optional
             Path for the plain-text log file.  Defaults to
             ``<prefix>.log`` when *None*.
         mode_restart : bool, optional
             If ``True``, attempt to resume from an existing checkpoint file
-            and continue accumulating blocks.  Default ``False``.
+            and continue accumulating blocks.  The log *fname_log* is
+            then appended to, not overwritten, and gets the column
+            header only if it is new or empty.  Default ``False``.
         num_steps_basin : int, optional
             Number of single-electron relocation moves used to thermalize
             charge-transfer basins before equilibration.  Required for an
@@ -1452,9 +1454,18 @@ class _VMCDriverGTO:
         print(f"ℹ️\tAdjusted step size: {mc_stepsize:.4f} bohr "
               f"~ {mc_timestep:.4f} Ha⁻¹ in Brownian time")
 
+        # On restart the log is appended to, so the block lines of the
+        # earlier runs are kept; the column header is written only to
+        # a new or empty log.
+        write_header = True
         if fname_log is None \
                 or (isinstance(fname_log, str) and fname_log == ""):
             fout = sys.stdout
+        elif mode_restart:
+            p_log = pathlib.Path(fname_log)
+            write_header = not (p_log.exists()
+                                and p_log.stat().st_size > 0)
+            fout = open(fname_log, 'a', 1)
         else:
             fout = open(fname_log, 'w', 1)
 
@@ -1493,6 +1504,10 @@ class _VMCDriverGTO:
                     'distance' if 'scheme2' in self.gr_scheme
                     else 'mo_density'
                 )
+                # Whether the forces include the CPHF orbital
+                # response; postproc_h5_pgcs reads it for the
+                # torque diagnostic.
+                f.attrs['mo_relax'] = bool(self.mo_relax)
                 f.create_dataset('grd_nn', data=grd_nn)
                 g = f.create_group("system")
                 asym = [mf.mol.atom_symbol(i) for i in range(num_nuc)]
@@ -1506,10 +1521,11 @@ class _VMCDriverGTO:
         # mark_samples = ((jnp.arange(num_steps_per_block)+1) == 0)
         print("ℹ️\tAdjusted batch size, number of batches: "
               f"{batch_size}, {num_batches}")
-        print("# block_cnt        E_loc_mean      E_loc_std"
-              "       eePotential     enPotential     Kinetic"
-              "          weight_block        Δt_block"
-              " acc_ratio", file=fout)
+        if write_header:
+            print("# block_cnt        E_loc_mean      E_loc_std"
+                  "       eePotential     enPotential     Kinetic"
+                  "          weight_block        Δt_block"
+                  " acc_ratio", file=fout)
 
         timestamp_prev = datetime.now()
         # Main sampling phase with pre-allocated arrays
@@ -1699,9 +1715,24 @@ def get_vmc_gto_func(mf,
         Indices of atoms forming a sub-cluster for gradient calculations.
         ``None`` (default) treats all atoms as one cluster.
     mo_relax : bool, optional
-        If ``True`` (default), relax the MO coefficients
-        to minimise the energy variance during the
-        cusp-correction step.
+        If ``True`` (default), the force estimator includes the
+        orbital response: the derivatives of the occupied MO
+        coefficients with respect to the nuclear coordinates,
+        solved from the coupled-perturbed Hartree-Fock (CPHF)
+        equations of *mf*, enter the kinetic-energy and
+        ``log|psi|`` (Pulay) terms of each gradient.  The
+        estimated force is then that of HF orbitals which relax
+        with the nuclei rather than of frozen MO coefficients, so
+        it follows a rigid rotation of the molecule and its total
+        torque is expected to vanish.  It changes neither the
+        sampled wave function and energy nor the cusp correction,
+        and it acts only with ``compute_gradients=True``.  With
+        ``force_warp='fast_warp'`` the orbital-response kinetic
+        term is dropped, as the bare one is (see
+        :func:`OmegaQMC.observables.force.vmc_gto_gradients`).
+        The value used is recorded in the ``mo_relax`` attribute
+        of ``<prefix>.grd.h5``.  Disabled for multi-determinant
+        trials (*trial*).
     trial : dict or None, optional
         Multi-Slater-determinant trial wave function, as produced
         by :func:`OmegaQMC.psi.trial.trial_from_pyscf` (CASSCF,

@@ -474,6 +474,55 @@ def test_torque_note_warns_only_beyond_nsigma():
     assert 'diagnostic, not a constraint' in note
 
 
+
+def test_torque_note_depends_on_mo_relax():
+    from OmegaQMC.observables.force import _torque_note
+    args = ('reference state', [0.05, 0.0, 0.0], [0.01, 0.01, 0.01])
+    with pytest.warns(UserWarning, match='expected torque is zero'):
+        note = _torque_note(*args, mo_relax=True)
+    assert 'mo_relax=True' in note
+    assert 'frozen MO coefficients' not in note
+    with pytest.warns(UserWarning, match='does not record mo_relax'):
+        note = _torque_note(*args, mo_relax=None)
+    assert 'frozen MO coefficients' not in note
+    with pytest.warns(UserWarning, match='frozen MO coefficients'):
+        _torque_note(*args, mo_relax=False)
+
+
+def test_rotational_projection_zeroes_torque():
+    coords = _bent_trimer()
+    ref = coords.mean(axis=0)
+    rng = np.random.default_rng(11)
+    grd = rng.normal(scale=0.01, size=coords.shape)
+    err = rng.uniform(0.001, 0.005, size=coords.shape)
+    grd_p, err_p, info = _project_force_sum_rules(
+        grd, err, coords, ref, return_info=True, rotational=True)
+    assert np.allclose(_total_force(grd_p), 0.0, atol=1e-12)
+    assert np.allclose(_total_torque(grd_p, coords, ref), 0.0,
+                       atol=1e-12)
+    assert np.all(info['net_err'] < 1e-9)
+    assert np.all(err_p <= err + 1e-15)
+    # the default keeps the torque free
+    grd_t, _ = _project_force_sum_rules(grd, err, coords, ref)
+    assert np.linalg.norm(_total_torque(grd_t, coords, ref)) > 1e-3
+
+
+def test_rotational_projection_linear_molecule():
+    # the axial torque row vanishes; the pseudo-inverse drops it
+    coords = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, 0.4],
+                       [0.0, 0.0, 1.7]])
+    ref = coords.mean(axis=0)
+    rng = np.random.default_rng(3)
+    grd = rng.normal(scale=0.01, size=coords.shape)
+    err = rng.uniform(0.001, 0.005, size=coords.shape)
+    grd_p, _ = _project_force_sum_rules(grd, err, coords, ref,
+                                        rotational=True)
+    assert np.all(np.isfinite(grd_p))
+    assert np.allclose(_total_force(grd_p), 0.0, atol=1e-12)
+    assert np.allclose(_total_torque(grd_p, coords, ref), 0.0,
+                       atol=1e-12)
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, '-q']))
