@@ -1329,7 +1329,6 @@ class _VMCDriverGTO:
 
         if isinstance(rng_key, int):
             rng_key = jax.random.key(rng_key)
-        rng_key_to_restart = rng_key.copy()
 
         # Initialize electron positions more efficiently
         rng_key, init_key = jax.random.split(rng_key)
@@ -1417,7 +1416,8 @@ class _VMCDriverGTO:
                 rng_key = jax.random.wrap_key_data(
                     jnp.array(f['rng_key'][:],
                               dtype=jnp.uint32))
-                rng_key_to_restart = rng_key.copy()
+                # The saved key is the one the previous segment ended
+                # with; splitting it moves the stream on.
                 rng_key, init_key = jax.random.split(rng_key)
                 walkers = jnp.array(f['walkers'][:])
                 if walkers_sharding is not None:
@@ -1636,8 +1636,10 @@ class _VMCDriverGTO:
             f.create_dataset('E_blocks', data=E_b)
             if E_cs_b:
                 f.create_dataset('E_cs_blocks', data=E_cs_b)
+            # The key after the last block, so that a restart continues
+            # the random stream instead of replaying this segment's.
             f.create_dataset('rng_key',
-                             data=jax.random.key_data(rng_key_to_restart))
+                             data=jax.random.key_data(rng_key))
             f.create_dataset('block_count', data=block_cnt,
                              dtype=jnp.int32)
             f.create_dataset('mc_stepsize',
