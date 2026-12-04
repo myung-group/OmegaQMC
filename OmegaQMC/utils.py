@@ -214,6 +214,18 @@ def batched_binning_analysis(x, batch_size=100):
 # blue_combine_states falls back to the inverse-variance estimator.
 MIN_BINS_PER_STATE = 5
 
+# Two block series whose largest difference is below this fraction of
+# their standard deviation carry the same information (e.g. a PGCS
+# state that is an exact symmetry of the local energy, Rz180 of a
+# diatomic); blue_combine_states merges them, so that Sigma is not
+# singular, and splits their weight equally.
+BLUE_DUP_RTOL = 1e-6
+
+# Smallest eigenvalue of the correlation matrix of the merged states,
+# relative to its largest, for blue_combine_states to invert Sigma;
+# below it the inverse-variance combine is used.
+BLUE_CORR_EIG_RTOL = 1e-8
+
 
 def blue_bin_size(n_blocks, kappa_max, n_states=1):
     """Bin size :func:`blue_combine_states` uses for a block series.
@@ -251,22 +263,123 @@ def binned_block_error(series):
     one_d = a.ndim == 1
     a = a.reshape(a.shape[0], -1)
     T, M = a.shape
-    err = np.full(M, np.inf)
     bins = np.ones(M, dtype=int)
     if T >= 2:
-        kappa = np.asarray(jax.vmap(
-            do_binning_analysis, in_axes=1, out_axes=(0, 0, 0, 0),
-        )(jnp.asarray(a))[3], dtype=np.float64)
+        kappa = block_kappas(a)
         for m in range(M):
-            b = blue_bin_size(T, kappa[m] if np.isfinite(kappa[m])
-                              else 1.0)
-            n_b = T // b
-            means = a[:n_b * b, m].reshape(n_b, b).mean(axis=1)
-            bins[m] = b
-            err[m] = np.std(means, ddof=1) / np.sqrt(n_b)
+            bins[m] = blue_bin_size(T, kappa[m])
+    err = binned_error_at(a, bins)
     if one_d:
         return err[0], bins[0]
     return err, bins
+
+
+def block_kappas(series, nan_to=1.0):
+    """Integrated autocorrelation time of each column of *series*.
+
+    *series* has shape ``(T,)`` or ``(T, M)``; returns an ``(M,)``
+    array from :func:`do_binning_analysis`, with a non-finite value
+    (e.g. from a constant column) replaced by *nan_to*, or kept when
+    *nan_to* is ``None``.
+    """
+    a = np.asarray(series, dtype=np.float64)
+    a = a.reshape(a.shape[0], -1)
+    kappa = np.asarray(jax.vmap(
+        do_binning_analysis, in_axes=1, out_axes=(0, 0, 0, 0),
+    )(jnp.asarray(a))[3], dtype=np.float64)
+    if nan_to is None:
+        return kappa
+    return np.where(np.isfinite(kappa), kappa, nan_to)
+
+
+def fft_block_error(series, kappa=None, fallback_bin_size=None):
+    """Standard error of the mean of block series from kappa.
+
+    For each column of *series* (shape ``(T,)`` or ``(T, M)``),
+    ``std * sqrt(kappa / T)`` with the integrated autocorrelation
+    time ``kappa`` (*kappa*, one per column, or
+    :func:`do_binning_analysis` on the column), as
+    :func:`do_binning_analysis` forms its ``serr``.  A constant column
+    has zero error.  Where kappa is not finite the error falls back,
+    with a warning, to :func:`binned_error_at` at *fallback_bin_size*
+    (default ``blue_bin_size(T, 1)``).  ``inf`` for ``T < 2``.
+    Returns an ``(M,)`` array, or a scalar for a 1-D series.
+
+    These are the variances :func:`blue_combine_states` puts on the
+    diagonal of Σ, so per-state errors reported with this function
+    are consistent with the combined one.
+    """
+    a = np.asarray(series, dtype=np.float64)
+    one_d = a.ndim == 1
+    a = a.reshape(a.shape[0], -1)
+    T, M = a.shape
+    if T < 2:
+        err = np.full(M, np.inf)
+        return err[0] if one_d else err
+    if kappa is None:
+        kappa = block_kappas(a, nan_to=None)
+    kappa = np.array(np.broadcast_to(
+        np.asarray(kappa, dtype=np.float64), (M,)))
+    sd = a.std(axis=0)
+    with np.errstate(invalid='ignore'):
+        err = sd * np.sqrt(kappa / T)
+    err = np.where(sd == 0.0, 0.0, err)
+    bad = (sd > 0.0) & ~(np.isfinite(kappa) & np.isfinite(err))
+    if np.any(bad):
+        b = (blue_bin_size(T, 1.0) if fallback_bin_size is None
+             else fallback_bin_size)
+        b = np.broadcast_to(np.asarray(b, dtype=int), (M,))
+        err[bad] = binned_error_at(a[:, bad], b[bad])
+        warnings.warn(
+            f"fft_block_error: no finite autocorrelation time for"
+            f" {int(bad.sum())} of {M} series; their errors are"
+            " binned instead.",
+            stacklevel=2,
+        )
+    return err[0] if one_d else err
+
+
+def binned_error_at(series, bin_size):
+    """Standard error of the mean of block series at a given bin size.
+
+    Each column of *series* (shape ``(T,)`` or ``(T, M)``) is cut into
+    ``N_b = T // b`` bins of ``b`` blocks (*bin_size*, an int or one
+    per column), the remainder dropped, and the error is the standard
+    deviation of the bin means over ``sqrt(N_b)``: the diagonal of the
+    covariance :func:`blue_combine_states` forms at that bin size.
+    ``inf`` where fewer than two bins exist.  Returns an ``(M,)``
+    array.
+    """
+    a = np.asarray(series, dtype=np.float64)
+    a = a.reshape(a.shape[0], -1)
+    T, M = a.shape
+    b_all = np.broadcast_to(np.asarray(bin_size, dtype=int), (M,))
+    err = np.full(M, np.inf)
+    for m in range(M):
+        b = max(1, int(b_all[m]))
+        n_b = T // b
+        if n_b >= 2:
+            means = a[:n_b * b, m].reshape(n_b, b).mean(axis=1)
+            err[m] = np.std(means, ddof=1) / np.sqrt(n_b)
+    return err
+
+
+def blue_common_bin_size(series_per_label, labels, kappa_per_label=None):
+    """The bin size of :func:`blue_combine_states` for *labels*.
+
+    ``blue_bin_size(T, max_k kappa_k, K)``, with the kappas from
+    *kappa_per_label* or :func:`block_kappas` (a non-finite kappa
+    counts as 1).  It is the bin size of the correlations in Σ; the
+    variances come from :func:`fft_block_error`.
+    """
+    T = len(np.asarray(series_per_label[labels[0]]))
+    if kappa_per_label is None:
+        kappas = [float(block_kappas(series_per_label[lbl])[0])
+                  for lbl in labels]
+    else:
+        kappas = [float(kappa_per_label[lbl]) for lbl in labels]
+    finite = [k for k in kappas if np.isfinite(k)]
+    return blue_bin_size(T, max(finite, default=1.0), len(labels))
 
 
 def blue_combine_states(
@@ -275,19 +388,22 @@ def blue_combine_states(
     """Combine independent block-mean time series via BLUE.
 
     Builds the K×K covariance matrix Σ of the per-label
-    mean estimators from bin-mean cross-covariance:
-    block series are partitioned into bins of size
-    ``b = ceil(2 · max_k κ_k)`` so that successive bin
-    means are approximately decorrelated, the sample
-    covariance of the (N_b, K) bin-mean matrix gives
-    ``S``, and ``Σ = S / N_b`` is the resulting
-    covariance of the per-label mean estimators —
-    capturing both within-series autocorrelation (via
-    the bin size) and cross-series correlations at
-    matched block index.  The Best Linear Unbiased
-    Estimator under the unit-sum linear constraint is
-    then ``w = Σ⁻¹ 1 / (1ᵀ Σ⁻¹ 1)``, ``μ = wᵀ Ê``,
-    ``Var(μ) = 1 / (1ᵀ Σ⁻¹ 1)``.  The full BLUE is used only
+    mean estimators as ``Σ = D^½ C D^½``.  The variances
+    ``D_kk = s_k²`` are the autocorrelation-time errors of
+    :func:`fft_block_error` (``s_k = std_k sqrt(κ_k / T)``).
+    The correlations ``C`` come from bin-mean
+    cross-covariance: block series are partitioned into
+    bins of size ``b = ceil(2 · max_k κ_k)``, the sample
+    covariance of the (N_b, K) bin-mean matrix, normalized
+    to unit diagonal, captures the cross-series
+    correlations at matched block index.  Binning at that
+    size underestimates each variance (by ~25% for an AR(1)
+    series) but not, to the same order, the correlations,
+    which is why the variances come from κ.  The Best
+    Linear Unbiased Estimator under the unit-sum linear
+    constraint is then ``w = Σ⁻¹ 1 / (1ᵀ Σ⁻¹ 1)``,
+    ``μ = wᵀ Ê``, ``Var(μ) = wᵀ Σ w = 1 / (1ᵀ Σ⁻¹ 1)``.
+    The full BLUE is used only
     when Σ is positive definite *and* there are enough bins to
     estimate its off-diagonals (``N_b ≥ MIN_BINS_PER_STATE·K``).
     With too few bins the BLUE weights become noise-driven
@@ -295,6 +411,17 @@ def blue_combine_states(
     falls back to the inverse-variance (diagonal-Σ) estimator;
     a (near-)degenerate covariance with non-positive variances
     falls back to an equal-weight average.  Every fallback warns.
+
+    States whose block series coincide to :data:`BLUE_DUP_RTOL` of
+    their standard deviation (an exact symmetry of the local
+    energy) make Σ singular; they are merged into one before the
+    solve, with a warning, and share its weight equally, so that
+    identical states give the error of one of them.  Σ is also
+    treated as singular, and the inverse-variance combine (with the
+    κ variances) used, when the smallest eigenvalue of ``C`` is below
+    :data:`BLUE_CORR_EIG_RTOL` times the largest.  The bin size is
+    :func:`blue_common_bin_size`; :func:`fft_block_error` with the
+    same κ gives per-state errors consistent with the combined one.
 
     Parameters
     ----------
@@ -307,10 +434,12 @@ def blue_combine_states(
         combine.  The output ``weights`` is in this
         order.
     kappa_per_label : dict, optional
-        Per-label integrated autocorrelation time used
-        to set the bin size.  When ``None`` each κ is
-        computed internally via
-        :func:`do_binning_analysis`.
+        Per-label integrated autocorrelation time, setting
+        the variances and the bin size.  When ``None`` each
+        κ is computed internally via
+        :func:`do_binning_analysis`.  A non-finite κ counts
+        as 1 for the bin size, and its variance is binned
+        (with a warning; see :func:`fft_block_error`).
 
     Returns
     -------
@@ -328,7 +457,7 @@ def blue_combine_states(
         include negative entries when series are
         strongly cross-correlated.
     bin_size : int
-        Bin size used to build Σ.
+        Bin size of the correlations ``C``.
     """
     K = len(labels)
     E = np.column_stack(
@@ -338,17 +467,12 @@ def blue_combine_states(
     T = E.shape[0]
 
     if kappa_per_label is None:
-        kappas = [
-            float(
-                do_binning_analysis(
-                    jnp.asarray(series_per_label[lbl])
-                )[3]
-            )
-            for lbl in labels
-        ]
+        kappas = block_kappas(E, nan_to=None)
     else:
-        kappas = [float(kappa_per_label[lbl]) for lbl in labels]
-    kappa_max = max(kappas) if kappas else 1.0
+        kappas = np.array(
+            [float(kappa_per_label[lbl]) for lbl in labels])
+    finite = kappas[np.isfinite(kappas)]
+    kappa_max = float(finite.max()) if finite.size else 1.0
 
     # With too few bins for a (K×K) covariance the bin size
     # falls back to the smallest viable one.
@@ -377,11 +501,50 @@ def blue_combine_states(
         mean = float(w @ state_means)
         return mean, float('inf'), 0.0, w, bin_size
 
+    # Per-state standard errors from kappa: the diagonal of Σ.
+    s_err = fft_block_error(E, kappa=kappas, fallback_bin_size=bin_size)
+
+    # Merge states whose series duplicate an earlier one's.
+    sd = E.std(axis=0)
+    group_of = list(range(K))
+    reps = []
+    for j in range(K):
+        for i in reps:
+            diff = float(np.max(np.abs(E[:, j] - E[:, i])))
+            if diff <= BLUE_DUP_RTOL * max(sd[i], sd[j]) \
+                    or diff == 0.0:
+                group_of[j] = i
+                break
+        else:
+            reps.append(j)
+    if len(reps) < K:
+        dups = [f"{labels[j]!r} = {labels[group_of[j]]!r}"
+                for j in range(K) if group_of[j] != j]
+        warnings.warn(
+            "blue_combine_states: states with identical block"
+            f" series ({', '.join(dups)}) are merged and share"
+            " one weight; they add no information.",
+            stacklevel=2,
+        )
+    K_all = K
+    bin_means = bin_means[:, reps]
+    state_means = state_means[reps]
+    s_err = s_err[reps]
+    K = len(reps)
+    ones = np.ones(K)
+
     centered = bin_means - bin_means.mean(
         axis=0, keepdims=True,
     )
     S = centered.T @ centered / (N_b - 1)  # (K, K)
-    Sigma = S / N_b  # covariance of the means
+    # Correlations of the binned means, then Σ = D^½ C D^½ with
+    # the κ variances (see the docstring).
+    d_b = np.sqrt(np.clip(np.diag(S), 0.0, None))
+    dd = np.outer(d_b, d_b)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        Corr = np.where(dd > 0.0, S / dd, 0.0)
+    np.fill_diagonal(Corr, 1.0)
+    Sigma = np.outer(s_err, s_err) * Corr  # covariance of the means
 
     # Minimum-variance (BLUE) weights solve ``Σ w ∝ 1`` and need
     # a positive-definite Σ.  PD alone is not enough, though:
@@ -398,11 +561,18 @@ def blue_combine_states(
     # fallback warns so the degradation is visible.
     diag = np.diag(Sigma)
     is_pd = False
+    ill_conditioned = False
     try:
         np.linalg.cholesky(Sigma)  # succeeds iff Σ is PD
-        sol = np.linalg.solve(Sigma, ones)
-        inv_sum = float(ones @ sol)
-        is_pd = np.isfinite(inv_sum) and inv_sum > 0.0
+        # PD to round-off is not enough: a near-singular Σ (states
+        # almost linearly dependent) gives huge opposite weights.
+        d = np.sqrt(diag)
+        eig = np.linalg.eigvalsh(Sigma / np.outer(d, d))
+        ill_conditioned = not eig[0] > BLUE_CORR_EIG_RTOL * eig[-1]
+        if not ill_conditioned:
+            sol = np.linalg.solve(Sigma, ones)
+            inv_sum = float(ones @ sol)
+            is_pd = np.isfinite(inv_sum) and inv_sum > 0.0
     except np.linalg.LinAlgError:
         pass
 
@@ -419,6 +589,14 @@ def blue_combine_states(
                 f"{MIN_BINS_PER_STATE} per state); the "
                 "off-diagonal covariance is unreliable, so "
                 "falling back to the inverse-variance combine.",
+                stacklevel=2,
+            )
+        elif ill_conditioned:
+            warnings.warn(
+                "blue_combine_states: covariance is near-singular"
+                " (min / max correlation eigenvalue <"
+                f" {BLUE_CORR_EIG_RTOL:g}); falling back to the"
+                " inverse-variance combine.",
                 stacklevel=2,
             )
         else:
@@ -443,6 +621,13 @@ def blue_combine_states(
 
     mean = float(w @ state_means)
     err = float(np.sqrt(max(var_mu, 0.0)))
+
+    # Each merged group's weight is shared equally by its members.
+    w_all = np.zeros(K_all)
+    for g, j in enumerate(reps):
+        members = [m for m in range(K_all) if group_of[m] == j]
+        w_all[members] = w[g] / len(members)
+    w = w_all
 
     ref_var = float(np.var(E[:, 0], ddof=1))
     neff = (

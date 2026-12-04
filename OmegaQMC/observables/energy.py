@@ -21,8 +21,10 @@ from functools import partial
 
 from ..utils import (
     CS_ESS_MIN,
-    do_binning_analysis,
+    block_kappas,
     blue_combine_states,
+    blue_common_bin_size,
+    fft_block_error,
     cs_selection_lines,
     equilibration_length,
     select_cs_states,
@@ -417,10 +419,14 @@ correlated-sample-averaged VMC energy.
     flat mean of reference local energies, or the
     fragment-weighted global mean of combo local
     energies (``sum(w·E_trans)/sum(w)``).
-    ``do_binning_analysis`` on each per-state block
-    sequence yields the autocorrelation-corrected
-    standard error and effective sample count
-    ``N_eff = N_blocks / kappa``.
+    Every printed standard error, per state and
+    combined, comes from the integrated autocorrelation
+    time of the block series
+    (:func:`OmegaQMC.utils.fft_block_error`,
+    ``std sqrt(kappa / N_blocks)``); the BLUE takes the
+    correlations between states from bins of the size
+    below and these variances, so identical states get
+    identical errors.  ``N_eff = N_blocks / kappa``.
 
     The combined VMC energy is then the **Best Linear
     Unbiased Estimator** (BLUE) of the common
@@ -438,17 +444,12 @@ correlated-sample-averaged VMC energy.
 
     The :math:`K \\times K` covariance matrix
     :math:`\\Sigma` of the per-state mean estimators
-    is constructed from bin-mean cross-covariance:
-    block series are partitioned into bins of size
-    ``b = ceil(2 · max_k κ_k)`` so that bin means are
-    approximately decorrelated, the sample covariance
-    of the ``N_b = T // b`` bin-mean vectors gives
-    :math:`S \\in \\mathbb{R}^{K \\times K}`, and
-    :math:`\\Sigma = S / N_b` is the resulting
-    covariance of the per-state mean estimators —
-    which captures both within-series autocorrelation
-    (via the bin size) and cross-series correlations
-    at matched block index.
+    is :math:`D^{1/2} C D^{1/2}`: the variances
+    :math:`D` from the autocorrelation times, the
+    correlations :math:`C` from the sample covariance
+    of the ``N_b = T // b`` bin means, with bins of
+    ``b = ceil(2 · max_k κ_k)`` blocks (see
+    :func:`OmegaQMC.utils.blue_combine_states`).
 
     Only the states chosen by
     :func:`OmegaQMC.utils.select_cs_states` enter the
@@ -614,21 +615,40 @@ correlated-sample-averaged VMC energy.
                     float((w * c_E).sum() / w.sum())
                 )
 
-        # Per-state: bin-FFT autocorrelation analysis
-        # gives kappa, which both sets the BLUE bin
-        # size and lets us report per-state N_eff.
+        # Per-state errors from kappa: the diagonal of the
+        # BLUE covariance, whose correlations come from bins
+        # of bin_size blocks, so the per-state and combined
+        # errors agree.
+        kappa_per_state = {
+            state: float(block_kappas(
+                E_b_per_state[state], nan_to=None)[0])
+            for state in states
+        }
+        bin_size = blue_common_bin_size(
+            E_b_per_state, blue_states,
+            kappa_per_label=kappa_per_state,
+        )
+        print(
+            "Standard errors from the autocorrelation time"
+            " (kappa)" + (
+                f"; correlations from bins of {bin_size} blocks"
+                if len(blue_states) > 1 else ""
+            ),
+            file=fout,
+        )
         all_state_results = {}
-        kappa_per_state = {}
         for state in states:
-            E_blocks = jnp.asarray(E_b_per_state[state])
-            xbar, serr, _, kappa = do_binning_analysis(
-                E_blocks,
-            )
-            kappa_per_state[state] = float(kappa)
-            neff = E_blocks.shape[0] / float(kappa)
-            all_state_results[state] = (
-                float(xbar), float(serr), neff,
-            )
+            E_blocks = np.asarray(E_b_per_state[state])
+            xbar = float(E_blocks.mean())
+            serr = float(fft_block_error(
+                E_blocks, kappa=kappa_per_state[state],
+                fallback_bin_size=bin_size,
+            ))
+            # N_eff = N_blocks / kappa (from the error, so that a
+            # binned fallback gets its own)
+            neff = (float(E_blocks.var()) / serr ** 2 if serr > 0
+                    else float('inf'))
+            all_state_results[state] = (xbar, serr, neff)
             label_txt = (
                 "reference" if state is None else state
             )
@@ -649,7 +669,7 @@ correlated-sample-averaged VMC energy.
             ):
                 print(line, file=fout)
         if len(blue_states) > 1:
-            blue_mean, blue_err, blue_neff, blue_w, bin_size = (
+            blue_mean, blue_err, blue_neff, blue_w, _ = (
                 blue_combine_states(
                     E_b_per_state, blue_states,
                     kappa_per_label=kappa_per_state,

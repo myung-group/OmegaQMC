@@ -523,6 +523,27 @@ def test_rotational_projection_linear_molecule():
                        atol=1e-12)
 
 
+
+def test_torque_note_ignores_roundoff_torque():
+    # a symmetric average cancels the torque sample by sample: zero
+    # to round-off with a round-off error (production HF log: 78.6
+    # "sigma" from -2.6e-16 +- 3.3e-18) is no alarm
+    import warnings
+    from OmegaQMC.observables.force import TORQUE_ATOL, _torque_note
+    assert TORQUE_ATOL == 1e-10
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        for mo_relax in (True, False, None):
+            assert _torque_note('fragment-wise average',
+                                [9.2e-16, -2.6e-16, 0.0],
+                                [6.3e-13, 3.3e-18, 0.0],
+                                mo_relax=mo_relax) is None
+    # a genuine torque next to a round-off one is still flagged
+    with pytest.warns(UserWarning, match='5.0 sigma'):
+        _torque_note('reference state', [0.05, -2.6e-16, 0.0],
+                     [0.01, 3.3e-18, 0.0])
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, '-q']))

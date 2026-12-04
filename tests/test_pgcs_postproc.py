@@ -26,6 +26,8 @@ from OmegaQMC.utils import (  # noqa: E402
     select_cs_states,
     binned_block_error,
     blue_bin_size,
+    blue_common_bin_size,
+    fft_block_error,
     do_binning_analysis_grds,
 )
 from OmegaQMC.observables.force import (  # noqa: E402
@@ -346,8 +348,7 @@ def _net_line(text, header, nth=0):
 def test_net_force_error_from_its_own_series(tmp_path):
     # The synthetic gradients do not sum to zero, so the reference
     # state's net force has a finite error, which must be that of its
-    # walker-averaged block series sum_I F_I, binned like the atoms.
-    from OmegaQMC.utils import binned_block_error
+    # walker-averaged block series sum_I F_I, estimated like the atoms.
     out, _ = _run(tmp_path, ess_min=0)
     text = out['force'][1]
     _, dnet = _net_line(text, 'Total force on system')
@@ -363,7 +364,7 @@ def test_net_force_error_from_its_own_series(tmp_path):
                    + 2.0 * (el - e_v)[..., None, None] * g[2])
             series.append(tot.mean(axis=(0, 1)).sum(axis=0))
     np.testing.assert_allclose(
-        dnet, binned_block_error(np.array(series))[0], rtol=2e-5,
+        dnet, fft_block_error(np.array(series)), rtol=2e-5,
     )
     assert np.all(dnet > 1e-3)
     assert 'Total torque (about center of mass)\n' in text
@@ -408,15 +409,17 @@ def test_averaged_net_force_zero_torque_kept_after_projection(tmp_path):
 # walker's few steps inside one block, combined over blocks and walkers
 # as independent; correlation between blocks was invisible to it, and
 # in a production run the errors came out several times too small.
-# Every printed error now comes from binning the walker-averaged
-# per-block series, as :func:`OmegaQMC.utils.blue_combine_states` bins
-# one state.  On a synthetic gradient file whose per-walker block
-# offsets follow an AR(1) process (rho = 0.5) these tests check
+# Every printed error now comes from the walker-averaged per-block
+# series and its autocorrelation time, the variance
+# :func:`OmegaQMC.utils.blue_combine_states` gives one state.  On a
+# synthetic gradient file whose per-walker block offsets follow an
+# AR(1) process (rho = 0.5) these tests check
 #
-# * that :func:`OmegaQMC.utils.binned_block_error` is the error
-#   ``blue_combine_states`` gives a single state, with its bin size;
+# * that :func:`OmegaQMC.utils.fft_block_error` is the error
+#   ``blue_combine_states`` gives a single state, and that
+#   :func:`OmegaQMC.utils.binned_block_error` keeps its bin size;
 # * that the printed per-state errors (atoms, net force, torque) are
-#   ``binned_block_error`` of the independently formed block series,
+#   ``fft_block_error`` of the independently formed block series,
 #   weighted for a secondary state, and agree with the analytic error
 #   of the AR(1) process, which the within-block estimate misses by a
 #   factor of about 2;
@@ -542,17 +545,21 @@ def _net(text, header):
     return nums[::2], nums[1::2]
 
 
-def test_binned_block_error_is_single_state_blue():
+def test_fft_block_error_is_single_state_blue():
     rng = np.random.default_rng(3)
     x = _ar1(rng, (300, 4))
     err, bins = binned_block_error(x)
+    err_k = fft_block_error(x)
     for m in range(x.shape[1]):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             _, e_blue, _, _, b_blue = blue_combine_states(
                 {0: x[:, m]}, [0])
         assert bins[m] == b_blue
-        np.testing.assert_allclose(err[m], e_blue, rtol=1e-12)
+        np.testing.assert_allclose(err_k[m], e_blue, rtol=1e-12)
+        np.testing.assert_allclose(
+            err_k[m], float(do_binning_analysis(x[:, m])[1]),
+            rtol=1e-10)
     kappa = float(do_binning_analysis(x[:, 0])[3])
     assert bins[0] == blue_bin_size(300, kappa) == int(np.ceil(2 * kappa))
     e1, b1 = binned_block_error(x[:, 0])
@@ -561,6 +568,14 @@ def test_binned_block_error_is_single_state_blue():
     assert blue_bin_size(10, 20.0) == 5
     assert blue_bin_size(10, 20.0, n_states=3) == 2
     assert np.isinf(binned_block_error(np.ones((1, 2)))[0]).all()
+    assert np.isinf(fft_block_error(np.ones((1, 2)))).all()
+    # a constant series has zero error; a non-finite kappa falls back
+    # to the binned error with a warning
+    assert fft_block_error(np.full(50, 3.0)) == 0.0
+    with pytest.warns(UserWarning, match='binned instead'):
+        e_nan = fft_block_error(x[:, 0], kappa=np.nan,
+                                fallback_bin_size=bins[0])
+    np.testing.assert_allclose(e_nan, err[0], rtol=1e-12)
 
 
 @pytest.mark.parametrize('label', [None, LABEL])
@@ -569,7 +584,7 @@ def test_state_errors_bin_the_block_series(run, label):
     text = _section(out['auto'][1], label)
     rows = _rows(text, 'Total forces (-gradients)')
     series, old = _block_series(path, label)
-    err, _ = binned_block_error(series.reshape(N_BLOCKS_blk, -1))
+    err = fft_block_error(series.reshape(N_BLOCKS_blk, -1))
     np.testing.assert_allclose(
         rows[:, 1::2], err.reshape(N_NUC_blk, 3), rtol=2e-5)
     np.testing.assert_allclose(
@@ -581,7 +596,7 @@ def test_state_errors_bin_the_block_series(run, label):
         series.sum(axis=1),
         np.cross(COORDS - com, series).sum(axis=1),
     ], axis=1)
-    net_err = binned_block_error(net)[0].reshape(2, 3)
+    net_err = fft_block_error(net).reshape(2, 3)
     np.testing.assert_allclose(
         _net(text, 'Total force on system')[1], net_err[0], rtol=2e-5)
     np.testing.assert_allclose(
@@ -714,9 +729,10 @@ def test_offset_error_matches_analytic(sig_a, old_lo, old_hi):
     blocks = _blocks(1, sig_a)
     offset, err, old, msgs = _diagnose(blocks)
     exact = _analytic_err(blocks)
-    # over seeds the binned error is 0.90 +- 0.08 of exact (BLUE's
-    # ceil(2 kappa) bins are a little short); the old one 0.58 / 5.8
-    assert 0.8 < err / exact < 1.15
+    # over 40 seeds the kappa error is 1.00 +- 0.12 of exact (this
+    # seed: 1.29; binning at ceil(2 kappa) gave 0.90 +- 0.08); the
+    # old one 0.58 / 5.8
+    assert 0.75 < err / exact < 1.35
     assert old_lo < old / exact < old_hi
     assert abs(offset) < CS_OFFSET_WARN_Z * err and not msgs
 
@@ -942,10 +958,13 @@ def test_cs_diagnostics_without_secondary_energies(tmp_path):
 # PGCS states are images of the same samples, so their block series can
 # be identical (e.g. a force component every operation leaves unchanged).
 # The combined error must then equal the single-series error, not
-# err / sqrt(K) as an independence assumption would give.  With few bins
-# :func:`OmegaQMC.utils.blue_combine_states` falls back to fixed weights,
-# but it propagates them through the full bin-mean covariance, so the
-# combined error is still exact here.
+# err / sqrt(K) as an independence assumption would give.
+# :func:`OmegaQMC.utils.blue_combine_states` merges series that coincide
+# to round-off (their covariance is singular; inverting it when
+# round-off leaves it positive definite gave weights of +-124 in a
+# production HF log), so the weights are equal and the error is the
+# single-series one; a near-singular covariance of distinct series falls
+# back to the inverse-variance combine.
 # ---------------------------------------------------------------------------
 
 
@@ -958,13 +977,160 @@ def test_identical_series_keep_single_series_error(K):
     _, err_1, _, _, bin_1 = blue_combine_states(
         {0: series}, [0], kappa_per_label={0: 1.0},
     )
-    with pytest.warns(UserWarning, match='falling back'):
+    with pytest.warns(UserWarning, match='merged and share one weight'):
         mean, err, _, w, bin_k = blue_combine_states(
             {k: series for k in labels}, labels, kappa_per_label=kappa,
         )
     assert bin_k == bin_1 == 2
-    np.testing.assert_allclose(w.sum(), 1.0)
+    np.testing.assert_allclose(w, np.full(K, 1.0 / K))
     np.testing.assert_allclose(mean, series.mean())
     np.testing.assert_allclose(err, err_1, rtol=1e-12)
-    bins = series.reshape(5, 2).mean(axis=1)
-    np.testing.assert_allclose(err_1, bins.std(ddof=1) / np.sqrt(5))
+    np.testing.assert_allclose(
+        err_1, series.std() * np.sqrt(1.0 / series.size), rtol=1e-12)
+
+
+def test_roundoff_duplicates_give_finite_weights():
+    # E_L(Rz180 R) = E_L(R) to 1e-12 Ha for a diatomic: Sigma is
+    # singular up to round-off, which used to be inverted.
+    rng = np.random.default_rng(5)
+    a = 1e-3 * _ar1(rng, (400, 1))[:, 0] - 14.97
+    b = a + 1e-13 * rng.normal(size=a.shape)
+    series = {None: a, 'Rz180': b}
+    with pytest.warns(UserWarning, match='merged'):
+        mean, err, neff, w, bin_size = blue_combine_states(
+            series, [None, 'Rz180'])
+    np.testing.assert_allclose(w, [0.5, 0.5])
+    # the per-state (kappa) error is the combined error
+    np.testing.assert_allclose(err, fft_block_error(a), rtol=1e-6)
+    assert bin_size == blue_common_bin_size(series, [None, 'Rz180'])
+    np.testing.assert_allclose(mean, 0.5 * (a.mean() + b.mean()))
+
+
+def test_near_singular_covariance_falls_back():
+    # distinct but almost linearly dependent states (correlation
+    # 1 - 1e-12): inverse-variance weights, not huge opposite ones
+    rng = np.random.default_rng(6)
+    a = _ar1(rng, (400, 1))[:, 0]
+    b = 2.0 * a + 1e-6 * rng.normal(size=a.shape)
+    with pytest.warns(UserWarning, match='near-singular'):
+        _, err, _, w, _ = blue_combine_states({0: a, 1: b}, [0, 1])
+    assert np.all(w > 0) and np.isclose(w.sum(), 1.0)
+    assert np.isfinite(err)
+
+
+def test_energy_identical_states_equal_errors(tmp_path):
+    # a diatomic-like file: the secondary state's energies are the
+    # reference's, so the per-state and BLUE errors must agree
+    pre = str(tmp_path / 'dup')
+    _write_file_blk(pre + '.grd.h5')
+    with h5py.File(pre + '.grd.h5', 'a') as f:
+        for b in range(N_BLOCKS_blk):
+            f['fragment_weights'][LABEL][f'{b}'][...] = 1.0
+    log = str(tmp_path / 'e.log')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        enr, err = energy.postproc_h5_pgcs(prefix=pre, logfile=log)
+    with open(log) as fh:
+        text = fh.read()
+    per_state = [float(x) for x in
+                 re.findall(r'^E\[.*\] = \S+ ± (\S+)', text, re.M)]
+    assert len(per_state) == 2 and per_state[0] == per_state[1]
+    w = [float(x) for x in re.findall(r'^    \S+ += ([-+]\S+)$',
+                                       text, re.M)]
+    assert w == [0.5, 0.5]
+    np.testing.assert_allclose(err, per_state[0], rtol=0, atol=1e-8)
+    assert 'over 2 states' in text
+
+
+
+def test_force_averaged_rows_are_the_blue(run):
+    # atom 1 (fragment 2) combines the reference with LABEL; its
+    # averaged rows (before the projection) are the BLUE of the two
+    # component series with the kappa variances, and atom 0 takes the
+    # reference alone
+    path, out = run
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        _, err = force.postproc_h5_pgcs(prefix=path[:-len('.grd.h5')],
+                                        project_sum_rules=False)
+    ref, _ = _block_series(path, None)
+    lab, _ = _block_series(path, LABEL)
+    for k in range(3):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            _, e_blue, _, _, _ = blue_combine_states(
+                {None: ref[:, 1, k], LABEL: lab[:, 1, k]},
+                [None, LABEL])
+        np.testing.assert_allclose(err[1, k], e_blue, rtol=2e-5)
+        np.testing.assert_allclose(
+            err[0, k], fft_block_error(ref[:, 0, k]), rtol=2e-5)
+
+
+def test_force_identical_states(tmp_path):
+    # the secondary state's gradients are the reference's: finite
+    # BLUE weights and, without the sum-rule projection, averaged
+    # rows (errors included) equal to the per-state ones
+    pre = str(tmp_path / 'dupf')
+    _write_file_blk(pre + '.grd.h5')
+    with h5py.File(pre + '.grd.h5', 'a') as f:
+        for b in range(N_BLOCKS_blk):
+            bcs = f'{b}'
+            f['grd_ee_en'][LABEL][bcs][...] = f['grd_ee_en'][bcs][()]
+            f['fragment_weights'][LABEL][bcs][...] = 1.0
+    log = str(tmp_path / 'f.log')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        force.postproc_h5_pgcs(prefix=pre, logfile=log,
+                               project_sum_rules=False)
+    with open(log) as fh:
+        text = fh.read()
+    msgs = [str(w.message) for w in caught]
+    assert not any('near-singular' in m or 'not positive' in m
+                   for m in msgs)
+    assert any('merged and share one weight' in m for m in msgs)
+    ref = _rows(_section(text, None), 'Total forces (-gradients)')
+    sec = _rows(_section(text, LABEL), 'Total forces (-gradients)')
+    np.testing.assert_array_equal(ref, sec)
+    avg = _rows(text, 'Total forces (-gradients, averaged)')
+    assert np.all(np.isfinite(avg))
+    # atom 1 is combined from two identical states: same row
+    np.testing.assert_allclose(avg, ref, rtol=1e-6, atol=1e-12)
+
+
+def test_blue_error_matches_spread_of_blue_mean():
+    # Two correlated, non-identical states (a common AR(1) part plus
+    # independent AR(1) noise of different size, rho = 0.8,
+    # kappa = 9): over replicas, the mean reported BLUE error matches
+    # the spread of the BLUE mean (0.997-1.016 over four seeds).
+    # Variances from bins of ceil(2 kappa) blocks made it ~12% low.
+    # T = 1600 gives ~90 correlation bins; with ~20 (T = 400) the
+    # fitted weights follow the noise in Sigma and the plug-in error
+    # is 4-10% low whatever the variances.
+    rho, T, R = 0.8, 1600, 1000
+    rng = np.random.default_rng(0)
+
+    def ar1(shape):
+        x = np.empty(shape)
+        x[0] = rng.normal(size=shape[1:])
+        for t in range(1, shape[0]):
+            x[t] = rho * x[t - 1] + np.sqrt(1 - rho ** 2) * rng.normal(
+                size=shape[1:])
+        return x
+
+    common = ar1((T, R))
+    s1 = common + 0.6 * ar1((T, R))
+    s2 = common + 1.2 * ar1((T, R))
+    means, errs, ws = [], [], []
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        for r in range(R):
+            m, e, _, w, _ = blue_combine_states(
+                {0: s1[:, r], 1: s2[:, r]}, [0, 1])
+            means.append(m)
+            errs.append(e)
+            ws.append(w)
+    ratio = np.mean(errs) / np.std(means, ddof=1)
+    assert 0.95 < ratio < 1.05
+    # the state with the smaller noise carries more weight
+    assert np.median(np.array(ws)[:, 0]) > 0.5
+

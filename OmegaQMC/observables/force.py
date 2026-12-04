@@ -52,8 +52,10 @@ from pyscf.data.nist import BOHR          # Angstrom per Bohr
 from ..utils import (
     CS_ESS_MIN,
     MIN_BINS_PER_STATE,
-    binned_block_error,
+    block_kappas,
+    blue_bin_size,
     blue_combine_states,
+    fft_block_error,
     compute_torque_with_error,
     cs_selection_lines,
     equilibration_length,
@@ -2083,13 +2085,38 @@ def _project_force_sum_rules(grd, grd_err, coords, ref, corr=None,
     return grd_proj, grd_err_proj
 
 
+def _fragment_states(atom_frag_map, blue_states):
+    """States entering each fragment's force BLUE.
+
+    Maps every fragment id of *atom_frag_map* to the reference
+    (``None``) followed by the kept secondary states (*blue_states*
+    after the first) whose label applies a non-identity operation to
+    that fragment; a fragment without one takes the reference alone.
+    """
+    frag_to_states = {fid: [None] for fid in set(atom_frag_map)}
+    for label in blue_states[1:]:
+        for part in label.split(','):
+            fid_str, op = part.split(':')
+            if op != 'E':
+                frag_to_states[int(fid_str)].append(label)
+                break
+    return frag_to_states
+
+
 # Number of standard errors by which a total torque must differ from
 # zero for :func:`_torque_note` to flag it.
 TORQUE_NSIGMA = 4.0
 
+# Torque components (Hartree) at or below this magnitude are zero to
+# round-off -- e.g. those a symmetric PGCS average cancels sample by
+# sample, whose propagated error is round-off too -- and are never
+# flagged by :func:`_torque_note`.  Statistical torques of a VMC run
+# are many orders of magnitude larger.
+TORQUE_ATOL = 1e-10
+
 
 def _torque_note(where, torque, dtau, nsigma=TORQUE_NSIGMA,
-                 mo_relax=False):
+                 mo_relax=False, atol=TORQUE_ATOL):
     """Flag a total torque that differs significantly from zero.
 
     The translational sum rule is exact, but the torque of a frozen-
@@ -2104,12 +2131,16 @@ def _torque_note(where, torque, dtau, nsigma=TORQUE_NSIGMA,
     torque is a diagnostic, never an error: when some component
     exceeds *nsigma* times its (nonzero) error, this issues a
     warning and returns the note for the log, else returns
-    ``None``.  *where* names the rows (e.g. ``"reference state"``).
+    ``None``.  Components no larger than *atol* in magnitude are
+    zero to round-off (a symmetric average cancels them; their
+    error is round-off as well) and are never flagged.  *where*
+    names the rows (e.g. ``"reference state"``).
     """
     torque = np.asarray(torque, dtype=float)
     dtau = np.asarray(dtau, dtype=float)
     with np.errstate(divide='ignore', invalid='ignore'):
-        z = np.where(dtau > 0.0, np.abs(torque) / dtau, 0.0)
+        z = np.where((dtau > 0.0) & (np.abs(torque) > atol),
+                     np.abs(torque) / dtau, 0.0)
     if not np.any(z > nsigma):
         return None
     head = (f"Note: total torque of the {where} is {z.max():.1f} sigma"
@@ -2277,10 +2308,11 @@ def _cs_diagnostic_lines(label, acc, stats):
           Z_b = (Y_b - r W_b) / Wbar - (D_b - d n_b) / nbar ,
 
       with ``D_b = sum (E_L(R) - E_V)`` over the block's ``n_b``
-      samples and ``d = sum_b D_b / sum_b n_b`` (zero), is binned by
-      :func:`OmegaQMC.utils.binned_block_error`, as BLUE bins a
-      state, so correlation between blocks is accounted for and the
-      noise common to ``E_L(T R)`` and ``E_L(R)`` cancels;
+      samples and ``d = sum_b D_b / sum_b n_b`` (zero), gets its
+      error from its autocorrelation time
+      (:func:`OmegaQMC.utils.fft_block_error`), as every state does,
+      so correlation between blocks is accounted for and the noise
+      common to ``E_L(T R)`` and ``E_L(R)`` cancels;
     * ``max |E_L(T R) - E_L(R)|``.
 
     The offset is zero in expectation for any operation (it estimates
@@ -2316,7 +2348,7 @@ def _cs_diagnostic_lines(label, acc, stats):
     if nblk > 1:
         z = ((Y - offset * W) / W.mean()
              - (D - D.sum() / n.sum() * n) / n.mean())
-        serr = float(binned_block_error(z)[0])
+        serr = float(fft_block_error(z))
     else:
         serr = float('nan')
     lines.append(
@@ -2374,10 +2406,13 @@ nuclear forces using PGCS.
 
     Every printed error bar (per-atom forces, net force and torque,
     per state and averaged) comes from the walker-averaged per-block
-    series of that quantity, binned by
-    :func:`OmegaQMC.utils.binned_block_error` exactly as
-    :func:`OmegaQMC.utils.blue_combine_states` bins one state, so it
-    accounts for correlation between blocks.
+    series of that quantity and its integrated autocorrelation time
+    (:func:`OmegaQMC.utils.fft_block_error`), so it accounts for
+    correlation between blocks.  These are the variances of the
+    covariance :func:`OmegaQMC.utils.blue_combine_states` combines
+    the states with, and of the covariance the sum-rule projection
+    is weighted by and propagates; both take the correlations from
+    bins of ``ceil(2 kappa)`` blocks.
 
     Parameters
     ----------
@@ -2719,9 +2754,9 @@ nuclear forces using PGCS.
         grd_ke_sum = {s: 0.0 for s in states}
         grd_pulay_sum = {s: 0.0 for s in states}
         # Per-block walker-averaged force series, feeding
-        # the final mean, every printed error bar (binned
-        # with ``binned_block_error``) and the BLUE block
-        # series.  Each entry is reduced to (num_nuc, 3) per
+        # the final mean, every printed error bar
+        # (``fft_block_error``) and the BLUE block series.
+        # Each entry is reduced to (num_nuc, 3) per
         # block so peak RAM stays O(num_nuc) rather than
         # growing as O(num_blocks * num_walkers).
         grd_blockmean_list = {s: [] for s in states}
@@ -2932,6 +2967,40 @@ nuclear forces using PGCS.
         # reference NN gradient tensor.
         num_nuc = int(grd_nn.shape[0])
 
+        # Kappa of every force component of every state: its
+        # per-state error (fft_block_error), the diagonal of its
+        # BLUE covariance.  One correlation bin size per
+        # component (atom, direction): that of the component's
+        # fragment-wise BLUE, from the kappas of the states
+        # entering it (the reference alone when nothing is
+        # combined); it is also the fallback bin size of a
+        # non-finite kappa.
+        comp_kappa = {}
+        for s in states:
+            if valid_samples_count[s] > 0 and grd_blockmean_list[s]:
+                ser = np.asarray(jnp.stack(grd_blockmean_list[s]))
+                comp_kappa[s] = block_kappas(
+                    ser.reshape(len(ser), -1), nan_to=None,
+                ).reshape(num_nuc, 3)
+        n_blk_all = (len(grd_blockmean_list[None])
+                     if grd_blockmean_list[None] else len(block_nums))
+        frag_states = (
+            _fragment_states(atom_frag_map, blue_states)
+            if atom_frag_map is not None and combo_labels else None
+        )
+        comp_bin = np.ones((num_nuc, 3), dtype=int)
+        for i in range(num_nuc):
+            rel = ([None] if frag_states is None
+                   else frag_states[atom_frag_map[i]])
+            rel = [s for s in rel if s in comp_kappa]
+            for k in range(3):
+                kmax = max((comp_kappa[s][i, k] for s in rel
+                            if np.isfinite(comp_kappa[s][i, k])),
+                           default=1.0)
+                comp_bin[i, k] = blue_bin_size(
+                    n_blk_all, kmax, max(len(rel), 1),
+                )
+
         for state_label in states:
             vsc = valid_samples_count[state_label]
             if vsc > 0:
@@ -2953,18 +3022,19 @@ nuclear forces using PGCS.
                 )
                 grd_tot = grd_block_series.mean(axis=0)
 
-                # Standard errors from binning the block
-                # series, exactly as ``blue_combine_states``
-                # bins one state, so that the per-state rows
-                # and the BLUE inputs agree and correlation
-                # between blocks is accounted for.
+                # Standard errors from the autocorrelation time
+                # of each component's block series, the
+                # variances the BLUE uses, so that the
+                # per-state rows and the averaged rows agree.
                 series_np = np.asarray(grd_block_series)
                 n_blk = series_np.shape[0]
-                err_np, bins_np = binned_block_error(
+                err_np = fft_block_error(
                     series_np.reshape(n_blk, -1),
+                    kappa=comp_kappa[state_label].reshape(-1),
+                    fallback_bin_size=comp_bin.reshape(-1),
                 )
                 grd_err = jnp.asarray(err_np.reshape(num_nuc, 3))
-                state_bin_size = int(bins_np.max())
+                state_bin_size = int(comp_bin.max())
 
                 torque, _ = (
                     compute_torque_with_error(
@@ -2973,14 +3043,14 @@ nuclear forces using PGCS.
                 )
                 # Errors of the net force and of the torque
                 # about the center of mass, (2, 3), from their
-                # own block series, binned the same way.
+                # own block series, estimated the same way.
                 net_series = np.concatenate([
                     series_np.sum(axis=1),
                     np.cross(rel_com, series_np).sum(axis=1),
                 ], axis=1)
-                net_err = binned_block_error(
+                net_err = fft_block_error(
                     net_series,
-                )[0].reshape(2, 3)
+                ).reshape(2, 3)
 
                 grd_ee_en = jnp.mean(grd_ee_en, axis=0)
                 grd_ke = jnp.mean(grd_ke, axis=0)
@@ -3178,18 +3248,9 @@ nuclear forces using PGCS.
 
         # --- Fragment-wise BLUE averaging of PGCS ---
         if atom_frag_map is not None and combo_labels:
-            frag_to_states = {}
-            for fid in set(atom_frag_map):
-                frag_to_states[fid] = [None]
-
             # Only the kept states; a fragment left without
             # a secondary state takes the reference alone.
-            for label in blue_states[1:]:
-                for part in label.split(','):
-                    fid_str, op = part.split(':')
-                    if op != 'E':
-                        frag_to_states[int(fid_str)].append(label)
-                        break
+            frag_to_states = frag_states
 
             avg_grd_tot_np = np.zeros((num_nuc, 3))
             avg_grd_err_np = np.zeros((num_nuc, 3))
@@ -3262,6 +3323,10 @@ nuclear forces using PGCS.
                         mean, err, _, w_ik, bin_ik = (
                             blue_combine_states(
                                 series_ik, relevant_states,
+                                kappa_per_label={
+                                    s: comp_kappa[s][i, k]
+                                    for s in relevant_states
+                                },
                             )
                         )
                         avg_grd_tot_np[i, k] = mean
