@@ -30,6 +30,13 @@ from .vmcopt_gto_irsgd import (
 )
 from .utils import _make_sharding, binned_block_error
 
+# Below this ratio of the extreme eigenvalues of the correlation
+# matrix of the parameter gradients, chi^2 uses the diagonal.
+PARAM_GRAD_CORR_EIG_RTOL = 1e-8
+# Warn when the final parameters fail the chi^2 stationarity test at
+# this p-value.
+PARAM_GRAD_PVALUE_WARN = 1e-3
+
 
 # -----------------------------------------------------------
 # Pytree flatten / unflatten helpers
@@ -64,6 +71,134 @@ def _unflatten_params(flat, treedef, shapes):
         leaves.append(flat[offset:offset + size].reshape(s))
         offset += size
     return jax.tree_util.tree_unflatten(treedef, leaves)
+
+
+def _param_labels(params_corr):
+    """Name each entry of the flattened parameter vector.
+
+    The order is that of :func:`_flatten_params`; an entry of the
+    leaf at ``params_corr['J2_pade']['unlike']`` is labelled
+    ``'J2_pade/unlike[1]'``.
+    """
+    leaves, _ = jax.tree_util.tree_flatten_with_path(params_corr)
+    labels = []
+    for path, leaf in leaves:
+        name = '/'.join(
+            str(getattr(k, 'key', getattr(k, 'idx', k)))
+            for k in path)
+        for idx in np.ndindex(*np.shape(leaf)):
+            labels.append(
+                name + ''.join(f'[{i}]' for i in idx))
+    return labels
+
+
+def _param_grad_stats(E_L, dlogpsi, cluster):
+    """Energy gradient with respect to the parameters, with errors.
+
+    For a real trial function and the sample drawn from |Psi|^2,
+
+        g_p = dE_V/dp = 2 <(E_L - <E_L>) (O_p - <O_p>)>,
+
+    with O_p = d ln Psi / dp; this is 2 H[1:, 0] of the linear-method
+    matrices.  The samples are grouped into clusters (walkers): the
+    walkers are independent Markov chains, but the snapshots of one
+    walker in successive blocks need not be.  The covariance of g is
+    the cluster-robust (sandwich) estimate
+
+        Sigma_g = m / (m - 1) * Z^T Z / n^2,
+        Z_c = sum_{i in c} (x_i - g),  x_i = 2 (E_i - <E>)(O_i - <O>),
+
+    which is the delta-method variance of g (x_i - g is its influence
+    function) and makes no assumption on the correlation within a
+    walker; with one snapshot per walker it is the naive one.
+
+    Parameters
+    ----------
+    E_L : array, shape (n,)
+    dlogpsi : array, shape (n, P)
+    cluster : array of int, shape (n,)
+        Walker index of each sample.
+
+    Returns
+    -------
+    dict
+        ``'grad'``, ``'err'`` (shape (P,)) and the summary
+        ``'max_abs_z'`` (max |g_p| / err_p), ``'chi2'``, ``'dof'``,
+        ``'chi2_kind'`` (``'full'``, g^T Sigma_g^-1 g, or
+        ``'diagonal'``, sum (g_p / err_p)^2, when Sigma_g is
+        ill-conditioned or rests on fewer than 2 P walkers),
+        ``'chi2_pvalue'``, ``'num_samples'`` and ``'num_walkers'``.
+        Parameters with a zero error (O_p constant over the sample)
+        are left out of the summary.
+    """
+    from scipy.stats import chi2 as chi2_dist
+    e = np.asarray(E_L, dtype=np.float64)
+    o = np.asarray(dlogpsi, dtype=np.float64)
+    n, P = o.shape
+    x = 2.0 * (e - e.mean())[:, None] * (o - o.mean(axis=0))
+    g = x.mean(axis=0)
+    _, inv = np.unique(np.asarray(cluster), return_inverse=True)
+    m = int(inv.max()) + 1 if n else 0
+    if m < 2:
+        warnings.warn(
+            f"Energy gradient from {m} walker(s): no error estimate",
+            stacklevel=3)
+        cov = np.full((P, P), np.inf)
+    else:
+        z = np.zeros((m, P))
+        np.add.at(z, inv, x - g)
+        cov = z.T @ z / n**2 * (m / (m - 1.0))
+    err = np.sqrt(np.diag(cov))
+    ok = np.isfinite(err) & (err > 0.0)
+    k = int(ok.sum())
+    zsc = np.where(ok, g / np.where(ok, err, 1.0), np.nan)
+    out = {'grad': g, 'err': err,
+           'max_abs_z': float(np.nanmax(np.abs(zsc))) if k else np.nan,
+           'chi2': np.nan, 'dof': k, 'chi2_kind': 'diagonal',
+           'chi2_pvalue': np.nan, 'num_samples': int(n),
+           'num_walkers': m}
+    if k == 0:
+        return out
+    chi2 = float(np.sum(zsc[ok] ** 2))
+    if m >= 2 * k:
+        c = cov[np.ix_(ok, ok)] / np.outer(err[ok], err[ok])
+        eig = np.linalg.eigvalsh(c)
+        if eig[0] > PARAM_GRAD_CORR_EIG_RTOL * eig[-1]:
+            gz = zsc[ok]
+            chi2 = float(gz @ np.linalg.solve(c, gz))
+            out['chi2_kind'] = 'full'
+    out['chi2'] = chi2
+    out['chi2_pvalue'] = float(chi2_dist.sf(chi2, k))
+    return out
+
+
+def _param_grad_line(st):
+    """One-line summary of :func:`_param_grad_stats`."""
+    return (f"dE/dp: max |g/err| = {st['max_abs_z']:.2f},"
+            f" chi2 = {st['chi2']:.1f} / {st['dof']}"
+            f" ({st['chi2_kind']}, p = {st['chi2_pvalue']:.3g};"
+            f" {st['num_samples']} samples,"
+            f" {st['num_walkers']} walkers)")
+
+
+def _nan_param_grad_stats(num_opt, num_samples=0):
+    """The result of :func:`_param_grad_stats` when it failed."""
+    return {'grad': np.full(num_opt, np.nan),
+            'err': np.full(num_opt, np.nan),
+            'max_abs_z': np.nan, 'chi2': np.nan, 'dof': 0,
+            'chi2_kind': 'diagonal', 'chi2_pvalue': np.nan,
+            'num_samples': int(num_samples), 'num_walkers': 0}
+
+
+def _safe_param_grad_stats(E_L, dlogpsi, cluster):
+    """:func:`_param_grad_stats`; on any failure, a warning and NaNs."""
+    try:
+        return _param_grad_stats(E_L, dlogpsi, cluster)
+    except Exception as exc:  # a diagnostic must never stop the run
+        warnings.warn(f"Energy-gradient diagnostic failed: {exc!r}",
+                      stacklevel=3)
+        return _nan_param_grad_stats(int(np.shape(dlogpsi)[-1]),
+                                     int(np.shape(dlogpsi)[0]))
 
 
 def _build_flat_mask(params_corr, frozen_keys):
@@ -591,6 +726,7 @@ class _VMCOptDriverGTO_Linear:
         shift_s_base=4.0,
         max_param_change=0.3,
         deriv_batch_size='auto',
+        param_grad=True,
         verbose=1,
     ):
         """Run linear method VMC optimization.
@@ -642,6 +778,15 @@ class _VMCOptDriverGTO_Linear:
             computation (limits VRAM).  ``'auto'``
             matches ``num_walkers`` so all derivatives
             are computed in a single vmap call.
+        param_grad : bool
+            Report the energy gradient with respect to the
+            optimizable parameters, g_p = 2 <(E_L - E)(O_p - <O_p>)>
+            with O_p = d ln Psi / dp, and its errors (see
+            :func:`_param_grad_stats`): in each epoch from the sample
+            already drawn, and for the returned parameters from the
+            walkers at the end of the final energy evaluation (one
+            extra derivative pass over *num_walkers* samples, no
+            extra sampling).  Default True.
         verbose : int
             Verbosity level.  0 = silent, 1 = per-epoch
             progress, 2 = also print parameter values
@@ -662,6 +807,19 @@ class _VMCOptDriverGTO_Linear:
             error; and ``'bin_size'``, in steps.  ``'shift_s'``:
             the overlap shift after the last epoch, to pass as
             *shift_s* to a continuing call.
+
+            With *param_grad*, also ``'param_grad_labels'``, the
+            names of the optimizable parameters (the columns below);
+            ``'param_grad'`` and ``'param_grad_err'``, arrays of shape
+            (num_epochs, num_opt) whose row e is the gradient at the
+            parameters epoch e started from (those its sample was
+            drawn with) and its error; ``'param_grad_summary'``, one
+            dict per epoch with ``'max_abs_z'``, ``'chi2'``,
+            ``'dof'``, ``'chi2_kind'``, ``'chi2_pvalue'``,
+            ``'num_samples'`` and ``'num_walkers'``; and
+            ``'param_grad_final'``, ``'param_grad_final_err'`` and
+            ``'param_grad_final_summary'``, the same for the returned
+            parameters.
         """
         params_corr = _init_params_corr(params_corr_init)
         _check_j2_cusps(params_corr, self.eps)
@@ -682,6 +840,11 @@ class _VMCOptDriverGTO_Linear:
         )
         opt_indices = jnp.where(flat_mask)[0]
         num_opt = int(opt_indices.shape[0])
+        if param_grad:
+            _labels = _param_labels(params_corr)
+            grad_labels = [_labels[i]
+                           for i in np.asarray(opt_indices)]
+            grad_rows, grad_errs, grad_summ = [], [], []
 
         if verbose >= 1:
             n_total = flat_params.shape[0]
@@ -1009,6 +1172,18 @@ class _VMCOptDriverGTO_Linear:
                     f" +/- {E_std / num_samples**0.5:.8f}"
                 )
 
+            # Energy gradient at the parameters the sample was drawn
+            # with; row i of the sample is walker i % num_walkers.
+            if param_grad:
+                st = _safe_param_grad_stats(
+                    E_L_all, dlogpsi_opt,
+                    np.arange(num_samples) % num_walkers)
+                grad_rows.append(st.pop('grad'))
+                grad_errs.append(st.pop('err'))
+                grad_summ.append(st)
+                if verbose >= 1:
+                    print("  " + _param_grad_line(st))
+
             # 4. Build matrices
             H, S = self._build_matrices(
                 E_L_all, dlogpsi_opt, dEL_opt
@@ -1179,7 +1354,7 @@ class _VMCOptDriverGTO_Linear:
             )
             print(f"Optimized params: {params_corr}")
 
-        return params_corr, {
+        stats = {
             'energy': {
                 'mean': final_E,
                 'stderr': final_err,
@@ -1188,6 +1363,62 @@ class _VMCOptDriverGTO_Linear:
             },
             'shift_s': float(shift_s),
         }
+        if param_grad:
+            stats['param_grad_labels'] = grad_labels
+            stats['param_grad'] = np.reshape(
+                np.asarray(grad_rows, dtype=np.float64),
+                (len(grad_rows), num_opt))
+            stats['param_grad_err'] = np.reshape(
+                np.asarray(grad_errs, dtype=np.float64),
+                (len(grad_errs), num_opt))
+            stats['param_grad_summary'] = grad_summ
+            st = self._final_param_grad(
+                walkers, flat_params, opt_indices,
+                compute_walker_derivs, deriv_batch_size,
+                walkers_sharding, n_devices)
+            stats['param_grad_final'] = st.pop('grad')
+            stats['param_grad_final_err'] = st.pop('err')
+            stats['param_grad_final_summary'] = st
+            if verbose >= 1:
+                print("Final " + _param_grad_line(st))
+            if st['chi2_pvalue'] < PARAM_GRAD_PVALUE_WARN:
+                warnings.warn(
+                    "The returned parameters are not stationary:"
+                    f" {_param_grad_line(st)}",
+                    stacklevel=2)
+        return params_corr, stats
+
+    @staticmethod
+    def _final_param_grad(walkers, flat_params, opt_indices,
+                          derivs_fn, bs, walkers_sharding,
+                          n_devices):
+        """Energy gradient at *flat_params* from the final walkers.
+
+        Each walker is one sample of an independent chain, so the
+        error is the naive one.  Never raises.
+        """
+        num_opt = int(opt_indices.shape[0])
+        try:
+            n = walkers.shape[0]
+            els, dlps = [], []
+            for i in range(0, n, bs):
+                batch = walkers[i:min(i + bs, n)]
+                if (walkers_sharding is not None
+                        and batch.shape[0] % n_devices == 0):
+                    batch = jax.device_put(batch, walkers_sharding)
+                el, dlp, _ = jax.vmap(
+                    derivs_fn, in_axes=(0, None),
+                )(batch, flat_params)
+                els.append(np.asarray(el))
+                dlps.append(np.asarray(dlp)[:, np.asarray(opt_indices)])
+            return _safe_param_grad_stats(
+                np.concatenate(els), np.concatenate(dlps),
+                np.arange(n))
+        except Exception as exc:  # diagnostics must never stop a run
+            warnings.warn(
+                f"Energy-gradient diagnostic failed: {exc!r}",
+                stacklevel=3)
+            return _nan_param_grad_stats(num_opt)
 
 
 def get_vmcopt_gto_func(
