@@ -49,6 +49,14 @@ import numpy as np
 import jax.numpy as jnp
 from pyscf.data.nist import BOHR          # Angstrom per Bohr
 
+from ..grd_store import (
+    DEFAULT_GRD_NUM_GROUPS,
+    GroupedReader,
+    file_block_nums,
+    file_combo_labels,
+    grd_storage_of,
+    write_block,
+)
 from ..utils import (
     CS_ESS_MIN,
     MIN_BINS_PER_STATE,
@@ -1075,6 +1083,35 @@ def vmc_nn_gradients_swct(
     return _grd_swct_batch
 
 
+def _write_grouped_and_energies(ofname_grd, block_cnt, num_groups,
+                                local_energies, ref_terms,
+                                single_frag_combos, combo_grd_ee_en,
+                                combo_grd_ke, combo_grd_logpsi,
+                                combo_weights, combo_E_local):
+    """Grouped-layout write of one block (see :mod:`OmegaQMC.grd_store`).
+
+    Returns the per-combo weighted-mean block energies, as the
+    samples-layout writers do.
+    """
+    combo_terms = {
+        label: (
+            jnp.vstack(combo_grd_ee_en[label]),
+            jnp.vstack(combo_grd_ke[label]),
+            jnp.vstack(combo_grd_logpsi[label]),
+            jnp.concatenate(combo_weights[label]),
+            jnp.concatenate(combo_E_local[label]),
+        )
+        for _, _, label in single_frag_combos
+    }
+    with h5py.File(ofname_grd, 'a') as f:
+        write_block(f, block_cnt, num_groups, local_energies,
+                    ref_terms, combo_terms)
+    return {
+        label: float(jnp.sum(t[3] * t[4]) / jnp.sum(t[3]))
+        for label, t in combo_terms.items()
+    }
+
+
 def save_nn_gradients(
     block_cnt,
     sampled_walkers,
@@ -1087,6 +1124,8 @@ def save_nn_gradients(
     log_psi_batch=None,
     local_energy_batch=None,
     apply_single_frag_symmop=None,
+    grd_storage='samples',
+    grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
 ):
     """Save per-block NN ZVZB gradient data.
 
@@ -1116,7 +1155,11 @@ def save_nn_gradients(
       *single_frag_combos* is non-empty.
 
     Block-level restart logic deletes any existing
-    datasets at ``<blk>`` before writing.
+    datasets at ``<blk>`` before writing.  That is the
+    samples layout (*grd_storage* ``'samples'``, the default
+    here); ``'grouped'`` writes per-(walker group, state) sums
+    instead, in *grd_num_groups* groups (see
+    :mod:`OmegaQMC.grd_store`).
 
     Parameters
     ----------
@@ -1237,6 +1280,14 @@ def save_nn_gradients(
     w_grd_ke = jnp.vstack(w_grd_ke)
     w_grd_logpsi = jnp.vstack(w_grd_logpsi)
 
+    if grd_storage == 'grouped':
+        return _write_grouped_and_energies(
+            ofname_grd, block_cnt, grd_num_groups, local_energies,
+            (w_grd_ee_en, w_grd_ke, w_grd_logpsi),
+            single_frag_combos, combo_grd_ee_en, combo_grd_ke,
+            combo_grd_logpsi, combo_weights, combo_E_local,
+        )
+
     with h5py.File(ofname_grd, 'a') as f:
         block_cnt_str = f'{block_cnt}'
 
@@ -1354,6 +1405,8 @@ def save_gto_gradients(
     local_energy_batch,
     apply_single_frag_symmop,
     param_response_batch=None,
+    grd_storage='samples',
+    grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
 ):
     """Save per-block nuclear-force gradient data.
 
@@ -1398,6 +1451,13 @@ def save_gto_gradients(
             dEL_dR_nuc, dlogpsi_dR_nuc)`` providing
             per-walker Jastrow parameter derivatives
             for the ZVZB2 estimator.
+        grd_storage : str
+            ``'samples'`` (default) writes every sample;
+            ``'grouped'`` writes per-(walker group, state) sums
+            (see :mod:`OmegaQMC.grd_store`).  Not with
+            *param_response_batch*.
+        grd_num_groups : int
+            Walker groups per block of the grouped layout.
 
     Returns:
         Dict mapping combo labels to their
@@ -1503,6 +1563,18 @@ def save_gto_gradients(
         w_dEL_dR_nuc = jnp.vstack(w_dEL_dR_nuc)
         w_dlogpsi_dR_nuc = jnp.vstack(
             w_dlogpsi_dR_nuc,
+        )
+
+    if grd_storage == 'grouped':
+        if has_pr:
+            raise ValueError("the zvzb2 parameter response has no"
+                             " grouped layout; use grd_storage="
+                             "'samples'")
+        return _write_grouped_and_energies(
+            ofname_grd, block_cnt, grd_num_groups, local_energies,
+            (w_grd_ee_en, w_grd_ke, w_grd_logpsi),
+            single_frag_combos, combo_grd_ee_en, combo_grd_ke,
+            combo_grd_logpsi, combo_weights, combo_E_local,
         )
 
     # Save to HDF5
@@ -2279,13 +2351,82 @@ def _cs_accumulate(acc, w, e_t, e_ref, e_v):
         w = np.asarray(w, dtype=np.float64).ravel()
         e_t = np.asarray(e_t, dtype=np.float64).ravel()
         e_ref = np.asarray(e_ref, dtype=np.float64).ravel()
-        acc['dmax'] = max(
-            acc['dmax'], float(np.abs(e_t - e_ref).max()),
+        _cs_accumulate_sums(
+            acc, float(w.sum()), float((w * (e_t - e_v)).sum()),
+            float((e_ref - e_v).sum()), e_ref.size,
+            float(np.abs(e_t - e_ref).max()),
         )
-        acc['w_blk'].append(float(w.sum()))
-        acc['y_blk'].append(float((w * (e_t - e_v)).sum()))
-        acc['d_blk'].append(float((e_ref - e_v).sum()))
-        acc['n_blk'].append(e_ref.size)
+
+
+def _cs_accumulate_sums(acc, w_sum, y_sum, d_sum, n, dmax):
+    """Fold one block's sums into *acc* (see :func:`_cs_accumulate`).
+
+    ``w_sum = sum w``, ``y_sum = sum w (E_L(T R) - E_V)``, ``d_sum =
+    sum (E_L(R) - E_V)`` over the block's *n* samples, and *dmax* its
+    ``max |E_L(T R) - E_L(R)|``; the grouped layout gives these from
+    its per-group sums.
+    """
+    acc['dmax'] = max(acc['dmax'], float(dmax))
+    acc['w_blk'].append(float(w_sum))
+    acc['y_blk'].append(float(y_sum))
+    acc['d_blk'].append(float(d_sum))
+    acc['n_blk'].append(int(n))
+
+
+def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
+    """One block's force terms per state from the grouped layout.
+
+    For state *s* and walker group *g* the weighted mean local force
+    is ``x_g = A_g / W_g`` with ``W_g = sum w`` and
+
+        A_g = W_g grd_nn + sum w grd_ee_en + sum w grd_ke
+              + 2 [sum w (E_L - c) grd_logpsi
+                   + (c - E_V) sum w grd_logpsi] ,
+
+    and the block's term of the force series is the mean of the
+    ``x_g`` weighted by the groups' sample counts.  This is the
+    estimator the samples layout gets with each walker its own group
+    (a weighted mean over a walker's steps, then the mean over
+    walkers); for the reference state (w = 1) it is the flat mean for
+    any grouping.
+
+    Returns
+    -------
+    dict
+        Per state: ``(block_mean, ee_en_sum, ke_sum, pulay_sum,
+        w_sum, cs)``, the sums over the block weighted by w, with
+        ``cs = (w_sum, y_sum, d_sum, n, dmax)`` for
+        :func:`_cs_accumulate_sums` (``None`` for the reference).
+    """
+    vec = rd.vectors(block_cnt)
+    nn = np.asarray(grd_nn, dtype=np.float64)
+    ref = rd.scalars(block_cnt, None)
+    c = ref['shift']
+    n_tot = int(ref['n'].sum())
+    d_sum = float(ref['sum_we'].sum()) + (c - enr_mean) * n_tot
+    out = {}
+    for label in states:
+        k = rd.index[label]
+        sc = rd.scalars(block_cnt, label)
+        sw = sc['sum_w']
+        ee = vec['sum_w_grd_ee_en'][k]
+        ke = vec['sum_w_grd_ke'][k]
+        pul = 2.0 * (vec['sum_w_e_grd_logpsi'][k]
+                     + (c - enr_mean) * vec['sum_w_grd_logpsi'][k])
+        a = sw[:, None, None] * nn + ee + ke + pul
+        ok = (sc['n'] > 0) & (sw > 0.0)
+        nk = sc['n'][ok].astype(np.float64)
+        xg = a[ok] / sw[ok][:, None, None]
+        bmean = np.einsum('g,gnk->nk', nk, xg) / nk.sum()
+        w_sum = float(sw.sum())
+        cs = None
+        if label is not None:
+            cs = (w_sum,
+                  float(sc['sum_we'].sum()) + (c - enr_mean) * w_sum,
+                  d_sum, n_tot, float(sc['max_abs_de'].max()))
+        out[label] = (bmean, ee.sum(axis=0), ke.sum(axis=0),
+                      pul.sum(axis=0), w_sum, cs)
+    return out
 
 
 def _cs_diagnostic_lines(label, acc, stats):
@@ -2386,6 +2527,19 @@ nuclear forces using PGCS.
     Group Correlated Sampling (PGCS) to obtain
     symmetry-averaged estimates of the nuclear forces
     and their statistical errors.
+
+    Both layouts of the file are read (see
+    :mod:`OmegaQMC.grd_store`).  A secondary state's term of the
+    per-block force series is a weighted mean over each walker's
+    steps, averaged over the walkers, in the samples layout; in the
+    grouped layout the weighted mean is taken over each walker group
+    instead, averaged over the groups weighted by their sample counts
+    (identical when every group is one walker, and for the reference
+    state, whose weights are 1, for any grouping).  Every energy,
+    weight and offset is a per-block sum and does not depend on the
+    layout.  The ee+eN, KE and Pulay rows of a secondary state are
+    its unweighted means in the samples layout and its means
+    weighted by w in the grouped one.
 
     Each secondary state's section of the log starts with its
     correlated-sampling diagnostics (mean weight, ``max w / sum
@@ -2594,10 +2748,11 @@ nuclear forces using PGCS.
         # inside the streaming block loop below
         # — peak host RAM stays O(per-block) instead of O(total file size).
 
-        block_nums = sorted(
-            int(k) for k in f['local_energies'].keys()
-            if k.isdigit()
-        )
+        # Either layout (see :mod:`OmegaQMC.grd_store`): the
+        # grouped one holds per-(block, walker group, state) sums.
+        grouped = grd_storage_of(f) == 'grouped'
+        rd = GroupedReader(f) if grouped else None
+        block_nums = file_block_nums(f)
 
         # Streaming pass over blocks — read only one block
         # of ``local_energies`` at a time, keeping the
@@ -2608,6 +2763,11 @@ nuclear forces using PGCS.
         block_sums = []
         block_sizes = []
         for block_cnt in block_nums:
+            if grouped:
+                s_, n_ = rd.ref_energy_sum(block_cnt)
+                block_sums.append(s_)
+                block_sizes.append(n_)
+                continue
             le_block = f['local_energies'][f'{block_cnt}']
             block_sums.append(
                 float(np.asarray(le_block[()]).sum(
@@ -2688,15 +2848,8 @@ nuclear forces using PGCS.
         proj_kind = ("translational + rotational" if rotational
                      else "translational only")
 
-        # Identify combo labels from fragment_weights
-        combo_labels = []
-        if 'fragment_weights' in f:
-            combo_labels = sorted(
-                k for k in f['fragment_weights']
-                if isinstance(
-                    f['fragment_weights'][k], h5py.Group,
-                )
-            )
+        # Secondary state labels (sorted, either layout)
+        combo_labels = file_combo_labels(f)
         states = [None] + combo_labels
         # States entering the BLUE, decided from the
         # fragment weights of the analysed blocks only, as
@@ -2764,7 +2917,7 @@ nuclear forces using PGCS.
         # state (per-block scalars only).
         cs_acc = {
             label: _new_cs_accumulator(
-                label in f['local_energies'],
+                grouped or label in f['local_energies'],
             )
             for label in combo_labels
         }
@@ -2783,6 +2936,36 @@ nuclear forces using PGCS.
 
         for block_cnt in block_nums:
             bcs = f'{block_cnt}'
+
+            if grouped:
+                # Per-group sums -> the same per-block terms; the
+                # component sums are weighted by w, so the printed
+                # ee+eN / KE / Pulay rows of a secondary state are
+                # its weighted means (unweighted in the samples
+                # layout).
+                terms = _grouped_block_terms(
+                    rd, block_cnt, states, grd_nn, enr_mean,
+                )
+                for state_label in states:
+                    bmean, ee_s, ke_s, pu_s, w_s, cs = (
+                        terms[state_label]
+                    )
+                    grd_blockmean_list[state_label].append(
+                        jnp.asarray(bmean)
+                    )
+                    grd_ee_en_sum[state_label] = (
+                        grd_ee_en_sum[state_label] + ee_s[None]
+                    )
+                    grd_ke_sum[state_label] = (
+                        grd_ke_sum[state_label] + ke_s[None]
+                    )
+                    grd_pulay_sum[state_label] = (
+                        grd_pulay_sum[state_label] + pu_s[None]
+                    )
+                    valid_samples_count[state_label] += w_s
+                    if cs is not None:
+                        _cs_accumulate_sums(cs_acc[state_label], *cs)
+                continue
 
             # Reference local energies E_L(R): Pulay term
             # of the reference state (and of any secondary

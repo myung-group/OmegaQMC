@@ -120,8 +120,10 @@ def test_vmc_nn_h2_gradients(tmp_path):
     )
     init_key = jax.random.key(99)
     prefix = str(tmp_path / 'h2_grd')
+    # this test reads the per-sample datasets
     driver = get_vmc_nn_func(
         mol, 'psiformer', init_key, prefix=prefix,
+        grd_storage='samples',
     )
 
     n_blocks = 3
@@ -257,9 +259,10 @@ def test_vmc_nn_h2_gradients_pgcs(tmp_path):
     )
     init_key = jax.random.key(99)
     prefix = str(tmp_path / 'h2_pgcs')
+    # this test reads the per-sample datasets
     vmc_run = get_vmc_nn_func(
         mol, 'psiformer', init_key, prefix=prefix,
-        symmop_list=['E', 'C2z', 'i'],
+        symmop_list=['E', 'C2z', 'i'], grd_storage='samples',
     )
     expected_combos = [c[2] for c in vmc_run.single_frag_combos]
     assert len(expected_combos) == 2, (

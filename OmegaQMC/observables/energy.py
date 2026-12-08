@@ -410,6 +410,8 @@ correlated-sample-averaged VMC energy.
     Reads the local-energy samples written by
     :func:`save_gto_gradients` /
     :func:`save_nn_gradients` to ``<prefix>.grd.h5``
+    (or, in the grouped layout of :mod:`OmegaQMC.grd_store`,
+    their per-group sums, which give the same block energies)
     and applies Point Group Correlated Sampling (PGCS)
     to obtain the symmetry-averaged total energy and
     its statistical error.  The energy analogue of
@@ -521,22 +523,27 @@ correlated-sample-averaged VMC energy.
             if logfile.endswith(".log") \
             else logfile.strip() + ".log"
 
+    from ..grd_store import (
+        GroupedReader, file_block_nums, file_combo_labels,
+        grd_storage_of,
+    )
     with h5py.File(ofname_grd, 'r') as f:
-        block_nums = sorted(
-            int(k) for k in f['local_energies']
-            if k.isdigit()
-        )
-
-        # Combo labels: sub-groups under fragment_weights.
-        combo_labels = []
-        if 'fragment_weights' in f:
-            combo_labels = sorted(
-                k for k in f['fragment_weights']
-                if isinstance(
-                    f['fragment_weights'][k], h5py.Group,
-                )
-            )
+        # Either layout (see :mod:`OmegaQMC.grd_store`); the
+        # grouped one gives the same per-block energies from its
+        # per-group sums.
+        grouped = grd_storage_of(f) == 'grouped'
+        rd = GroupedReader(f) if grouped else None
+        block_nums = file_block_nums(f)
+        combo_labels = file_combo_labels(f)
         states = [None] + combo_labels
+
+        def ref_block_mean(b):
+            if grouped:
+                s_, n_ = rd.ref_energy_sum(b)
+                return s_ / n_
+            return float(np.asarray(
+                f['local_energies'][f'{b}']
+            ).mean(dtype=np.float64))
 
         if ofname_log is None:
             fout = sys.stdout
@@ -548,12 +555,7 @@ correlated-sample-averaged VMC energy.
         if equil_cutoff == "auto":
             # Detect on the reference per-block mean-energy
             # series (one scalar per block).
-            ref_series = [
-                float(np.asarray(
-                    f['local_energies'][f'{b}']
-                ).mean(dtype=np.float64))
-                for b in block_nums
-            ]
+            ref_series = [ref_block_mean(b) for b in block_nums]
             equil_cutoff = equilibration_length(ref_series)
             print(
                 "Auto-detected equilibration at block"
@@ -589,14 +591,13 @@ correlated-sample-averaged VMC energy.
 
         for block_cnt in block_nums:
             # Reference: flat mean over (S, W) samples.
-            le_ref = np.asarray(
-                f['local_energies'][f'{block_cnt}']
-            )
-            E_b_per_state[None].append(
-                float(le_ref.mean(dtype=np.float64))
-            )
+            E_b_per_state[None].append(ref_block_mean(block_cnt))
 
             for label in combo_labels:
+                if grouped:
+                    E_b_per_state[label].append(
+                        rd.state_energy(block_cnt, label))
+                    continue
                 # Combo: importance-reweighted global mean
                 # — sum(w * E_trans) / sum(w) — over the
                 # flat (S*W,) sample axis.  Matches the

@@ -45,6 +45,8 @@ from .symm.point_groups import (auto_symmetrize_molecule,
                                 canonicalize_symmetry_axes)
 # from .constants import CHEMICAL_ACCURACY
 from .constants import MIN_DIST_THRESHOLD
+from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
+                        resolve_restart_storage, set_grd_storage_attrs)
 
 # VMC hyperparameters
 TARGET_ACCEPTANCE_RATE = 0.4
@@ -682,9 +684,13 @@ class _VMCDriverGTO:
                  force_estimator='simple',
                  force_warp='swct',
                  trial=None,
-                 jastrow_config=None):
+                 jastrow_config=None,
+                 grd_storage='grouped',
+                 grd_num_groups=DEFAULT_GRD_NUM_GROUPS):
         # --- Store state ---
         self.mf = mf
+        self.grd_storage = grd_storage
+        self.grd_num_groups = int(grd_num_groups)
         self.params_corr = params_corr
         self.mo_relax = mo_relax
         self.force_estimator = force_estimator
@@ -1494,6 +1500,12 @@ class _VMCDriverGTO:
             # mf.mol.unit describes the *input* geometry.
             g.create_dataset("units", data="BOHR")
 
+        # Layout of the gradient file; a restart keeps the file's.
+        grd_storage, grd_num_groups = (
+            self.grd_storage, self.grd_num_groups)
+        if compute_gradients and mode_restart:
+            grd_storage, grd_num_groups = resolve_restart_storage(
+                ofname_grd, grd_storage, grd_num_groups)
         if compute_gradients and not mode_restart:
             p = pathlib.Path(ofname_grd)
             if p.exists():
@@ -1508,6 +1520,7 @@ class _VMCDriverGTO:
                 # response; postproc_h5_pgcs reads it for the
                 # torque diagnostic.
                 f.attrs['mo_relax'] = bool(self.mo_relax)
+                set_grd_storage_attrs(f, grd_storage, grd_num_groups)
                 f.create_dataset('grd_nn', data=grd_nn)
                 g = f.create_group("system")
                 asym = [mf.mol.atom_symbol(i) for i in range(num_nuc)]
@@ -1592,6 +1605,8 @@ class _VMCDriverGTO:
                     param_response_batch=(
                         grad_kernels['param_response_batch']
                     ),
+                    grd_storage=grd_storage,
+                    grd_num_groups=grd_num_groups,
                 )
                 if combo_E:
                     all_E = [float(E_mean)] + list(combo_E.values())
@@ -1659,7 +1674,9 @@ def get_vmc_gto_func(mf,
                      cluster_idx: Collection[int] = None,
                      mo_relax: bool = True,
                      trial: dict | None = None,
-                     jastrow_config: dict | None = None):
+                     jastrow_config: dict | None = None,
+                     grd_storage: str = 'grouped',
+                     grd_num_groups: int = DEFAULT_GRD_NUM_GROUPS):
     """Construct a callable VMC driver for the given mean-field object.
 
     Assembles the trial wave function (Slater determinant + Jastrow factor
@@ -1749,6 +1766,19 @@ def get_vmc_gto_func(mf,
             {"J1": {"H": {"r_cut": 5.0}},
              "J2": {"r_cut": 10.0},
              "J3": {"r_cut": 5.0, "N_eI": 3, "N_ee": 3}}
+    grd_storage : str, optional
+        Layout of ``<prefix>.grd.h5`` (see
+        :mod:`OmegaQMC.grd_store`).  ``'grouped'`` (default) stores,
+        per block, walker group and PGCS state, float64 sums of the
+        weights, energies and force terms: everything the
+        post-processing reads, at a size independent of the number
+        of steps and walkers.  ``'samples'`` stores every sample, the
+        layout of earlier versions.  Force estimator ``'zvzb2'``
+        always uses ``'samples'``.  A restart continues in the
+        layout of the file it extends.
+    grd_num_groups : int, optional
+        Number of contiguous walker groups per block of the grouped
+        layout.  Default 100.
 
     Returns
     -------
@@ -1790,6 +1820,15 @@ def get_vmc_gto_func(mf,
             stacklevel=2)
         mo_relax = False
 
+    check_grd_storage(grd_storage, grd_num_groups)
+    if force_estimator == 'zvzb2' and grd_storage == 'grouped':
+        warnings.warn(
+            "force_estimator='zvzb2' stores per-sample parameter"
+            " derivatives, which have no grouped layout; writing"
+            " grd_storage='samples'",
+            stacklevel=2)
+        grd_storage = 'samples'
+
     params_corr = _validate_params_corr(params_corr, mf)
     params_cusp = _build_cusp_params(mf, cusp_scheme, mf.mol.natm)
 
@@ -1811,4 +1850,6 @@ def get_vmc_gto_func(mf,
                          force_estimator=force_estimator,
                          force_warp=force_warp,
                          trial=trial,
-                         jastrow_config=jastrow_config)
+                         jastrow_config=jastrow_config,
+                         grd_storage=grd_storage,
+                         grd_num_groups=grd_num_groups)

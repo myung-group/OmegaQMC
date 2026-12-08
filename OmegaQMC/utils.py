@@ -657,7 +657,9 @@ def select_cs_states(h5file, states, block_nums, ess_min=CS_ESS_MIN):
 
     ``ESS/N = (sum w)^2 / (N sum w^2)``
 
-    is formed over all steps, walkers and blocks.  A state with
+    is formed over all steps, walkers and blocks (from the per-group
+    sums ``sum_w``, ``sum_w2``, ``max_w`` and ``n`` in a file of the
+    grouped layout, see :mod:`OmegaQMC.grd_store`).  A state with
     ``ESS/N < ess_min`` is dropped; the reference state ``None`` is
     always kept.  Warns, and never raises, for every state that is
     dropped or has ``ESS/N <`` :data:`CS_ESS_MIN`.
@@ -688,21 +690,38 @@ def select_cs_states(h5file, states, block_nums, ess_min=CS_ESS_MIN):
     if isinstance(h5file, (str, os.PathLike)):
         with h5py.File(h5file, 'r') as f:
             return select_cs_states(f, states, block_nums, ess_min)
+    from .grd_store import GroupedReader, grd_storage_of
     block_nums = list(block_nums)
     drop = ess_min is not None and ess_min > 0
     kept, stats = [], {}
+    sec = [label for label in states if label is not None]
+    acc = {label: [0, 0.0, 0.0, 0.0] for label in sec}
+    if grd_storage_of(h5file) == 'grouped':
+        rd = GroupedReader(h5file)
+        for b in block_nums:
+            for label in sec:
+                g = rd.scalars(b, label)
+                a = acc[label]
+                a[0] += int(g['n'].sum())
+                a[1] += float(g['sum_w'].sum())
+                a[2] += float(g['sum_w2'].sum())
+                a[3] = max(a[3], float(g['max_w'].max()))
+    else:
+        for label in sec:
+            grp = h5file['fragment_weights'][label]
+            a = acc[label]
+            for b in block_nums:
+                w = np.asarray(grp[f'{b}'][()],
+                               dtype=np.float64).ravel()
+                a[0] += w.size
+                a[1] += float(w.sum())
+                a[2] += float(np.square(w).sum())
+                a[3] = max(a[3], float(w.max()))
     for label in states:
         if label is None:
             kept.append(label)
             continue
-        grp = h5file['fragment_weights'][label]
-        n, sw, sw2, wmax = 0, 0.0, 0.0, 0.0
-        for b in block_nums:
-            w = np.asarray(grp[f'{b}'][()], dtype=np.float64).ravel()
-            n += w.size
-            sw += float(w.sum())
-            sw2 += float(np.square(w).sum())
-            wmax = max(wmax, float(w.max()))
+        n, sw, sw2, wmax = acc[label]
         if n > 0 and sw > 0.0:
             ess = sw * sw / (n * sw2)
             mean_w, max_frac = sw / n, wmax / sw

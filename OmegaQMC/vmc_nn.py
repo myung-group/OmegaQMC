@@ -27,6 +27,8 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from .psi.nn.adapter import make_nn_log_psi
 from .constants import MIN_DIST_THRESHOLD
+from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
+                        set_grd_storage_attrs)
 from .utils import (
     do_binning_analysis,
     stop_file_found,
@@ -150,9 +152,12 @@ class _VMCDriverNN:
         self, mol_info, config, init_key,
         ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=None, nn_dtype='float32', force_warp=None,
-        backward='auto',
+        backward='auto', grd_storage='grouped',
+        grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
     ):
         from .observables.force import FORCE_WARPS_NN
+        self.grd_storage = grd_storage
+        self.grd_num_groups = int(grd_num_groups)
         if force_warp == 'none':
             force_warp = None
         if force_warp not in FORCE_WARPS_NN:
@@ -645,6 +650,8 @@ class _VMCDriverNN:
                 # fixed as the nuclei move (read by postproc_h5_pgcs
                 # for the torque diagnostic).
                 f.attrs['mo_relax'] = False
+                set_grd_storage_attrs(
+                    f, self.grd_storage, self.grd_num_groups)
                 f.create_dataset(
                     'grd_nn', data=grd_nn,
                 )
@@ -1045,6 +1052,8 @@ class _VMCDriverNN:
                     apply_single_frag_symmop=(
                         self._apply_single_frag_symmop
                     ),
+                    grd_storage=self.grd_storage,
+                    grd_num_groups=self.grd_num_groups,
                 )
                 if combo_E:
                     all_E = (
@@ -1157,7 +1166,8 @@ class _VMCDriverNN:
 def get_vmc_nn_func(
     mol_info, config, init_key, prefix='vmc',
     symmop_list=None, nn_dtype='float32', force_warp=None,
-    backward='auto',
+    backward='auto', grd_storage='grouped',
+    grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
 ):
     """Construct a VMC driver for NN wavefunctions.
 
@@ -1223,6 +1233,13 @@ def get_vmc_nn_func(
             it; the choice made is in the driver's ``backward``
             attribute.  The ZV kinetic term still differentiates the
             forward Laplacian with ``jax.jacfwd``.
+        grd_storage: Layout of ``<prefix>.grd.h5``, as for
+            :func:`~OmegaQMC.vmc_gto.get_vmc_gto_func`:
+            ``'grouped'`` (default) stores per-(block, walker
+            group, state) sums, ``'samples'`` every sample (see
+            :mod:`OmegaQMC.grd_store`).
+        grd_num_groups: Walker groups per block of the grouped
+            layout.  Default 100.
 
     Returns:
         :class:`_VMCDriverNN` instance.  Call it with
@@ -1236,9 +1253,11 @@ def get_vmc_nn_func(
     ofname_grd = prefix + ".grd.h5"
     fname_stop = prefix + ".STOP"
 
+    check_grd_storage(grd_storage, grd_num_groups)
     return _VMCDriverNN(
         mol_info, config, init_key,
         ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=symmop_list, nn_dtype=nn_dtype,
         force_warp=force_warp, backward=backward,
+        grd_storage=grd_storage, grd_num_groups=grd_num_groups,
     )

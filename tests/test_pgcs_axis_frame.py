@@ -173,6 +173,7 @@ def _frag_weight_ess(stretch):
             mf, None, prefix=prefix,
             symmop_list={1: ["E", "Rz180"]},
             cluster_idx=[[0, 1, 2]],
+            grd_storage="samples",     # reads the per-sample weights
         )
         vmc(jax.random.key(0), num_walkers=400,
             num_steps_per_block=20, num_blocks=6,
