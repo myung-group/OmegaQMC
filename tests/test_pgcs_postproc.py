@@ -508,13 +508,12 @@ def _block_series(path, label):
                 N_STEPS_blk, N_WALKERS_blk, N_NUC_blk, 3
             )
             if label is None:
-                xw = x.mean(axis=0)
+                series.append(x.mean(axis=(0, 1)))
             else:
+                # the PGCS ratio of block sums, sum w X / sum w
                 w = f['fragment_weights'][label][f'{b}'][()].reshape(
                     N_STEPS_blk, N_WALKERS_blk)
-                xw = np.einsum('sw,swnk->wnk', w, x) / w.sum(axis=0)[
-                    :, None, None]
-            series.append(xw.mean(axis=0))
+                series.append(np.einsum('sw,swnk->nk', w, x) / w.sum())
             serr = np.asarray(do_binning_analysis_grds(x)[1])
             sq = sq + (serr ** 2).sum(axis=0)
             count += serr.shape[0]

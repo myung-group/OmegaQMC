@@ -2376,19 +2376,17 @@ def _cs_accumulate_sums(acc, w_sum, y_sum, d_sum, n, dmax):
 def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
     """One block's force terms per state from the grouped layout.
 
-    For state *s* and walker group *g* the weighted mean local force
-    is ``x_g = A_g / W_g`` with ``W_g = sum w`` and
+    The block's term of the force series of state *s* is the ratio
+    of block sums ``A / W`` over all its samples, with ``W = sum w``
+    and
 
-        A_g = W_g grd_nn + sum w grd_ee_en + sum w grd_ke
-              + 2 [sum w (E_L - c) grd_logpsi
-                   + (c - E_V) sum w grd_logpsi] ,
+        A = W grd_nn + sum w grd_ee_en + sum w grd_ke
+            + 2 [sum w (E_L - c) grd_logpsi
+                 + (c - E_V) sum w grd_logpsi] ,
 
-    and the block's term of the force series is the mean of the
-    ``x_g`` weighted by the groups' sample counts.  This is the
-    estimator the samples layout gets with each walker its own group
-    (a weighted mean over a walker's steps, then the mean over
-    walkers); for the reference state (w = 1) it is the flat mean for
-    any grouping.
+    each sum the total over the walker groups: the estimator the
+    samples layout uses, so both layouts agree for any grouping
+    (for the reference state, w = 1, it is the flat block mean).
 
     Returns
     -------
@@ -2413,12 +2411,9 @@ def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
         ke = vec['sum_w_grd_ke'][k]
         pul = 2.0 * (vec['sum_w_e_grd_logpsi'][k]
                      + (c - enr_mean) * vec['sum_w_grd_logpsi'][k])
-        a = sw[:, None, None] * nn + ee + ke + pul
-        ok = (sc['n'] > 0) & (sw > 0.0)
-        nk = sc['n'][ok].astype(np.float64)
-        xg = a[ok] / sw[ok][:, None, None]
-        bmean = np.einsum('g,gnk->nk', nk, xg) / nk.sum()
         w_sum = float(sw.sum())
+        bmean = (w_sum * nn + ee.sum(axis=0) + ke.sum(axis=0)
+                 + pul.sum(axis=0)) / w_sum
         cs = None
         if label is not None:
             cs = (w_sum,
@@ -2529,17 +2524,13 @@ nuclear forces using PGCS.
     and their statistical errors.
 
     Both layouts of the file are read (see
-    :mod:`OmegaQMC.grd_store`).  A secondary state's term of the
-    per-block force series is a weighted mean over each walker's
-    steps, averaged over the walkers, in the samples layout; in the
-    grouped layout the weighted mean is taken over each walker group
-    instead, averaged over the groups weighted by their sample counts
-    (identical when every group is one walker, and for the reference
-    state, whose weights are 1, for any grouping).  Every energy,
-    weight and offset is a per-block sum and does not depend on the
-    layout.  The ee+eN, KE and Pulay rows of a secondary state are
-    its unweighted means in the samples layout and its means
-    weighted by w in the grouped one.
+    :mod:`OmegaQMC.grd_store`) and give the same results.  A
+    secondary state's term of the per-block force series is the
+    PGCS ratio of block sums, ``sum w X(T R) / sum w`` over all the
+    block's samples (the flat block mean for the reference state);
+    its ee+eN, KE and Pulay rows are its means weighted by w over all
+    analysed samples.  Every energy, weight and offset is likewise
+    formed from per-block sums.
 
     Each secondary state's section of the log starts with its
     correlated-sampling diagnostics (mean weight, ``max w / sum
@@ -2938,11 +2929,9 @@ nuclear forces using PGCS.
             bcs = f'{block_cnt}'
 
             if grouped:
-                # Per-group sums -> the same per-block terms; the
-                # component sums are weighted by w, so the printed
-                # ee+eN / KE / Pulay rows of a secondary state are
-                # its weighted means (unweighted in the samples
-                # layout).
+                # Per-group sums -> the same per-block terms as
+                # the samples layout (block-level ratios; component
+                # sums weighted by w).
                 terms = _grouped_block_terms(
                     rd, block_cnt, states, grd_nn, enr_mean,
                 )
@@ -3108,41 +3097,50 @@ nuclear forces using PGCS.
                         local_energies, enr_mean,
                     )
 
-                # Per-walker mean over the block's steps,
-                # weighted by the PGCS weights for a secondary
-                # state, then averaged over walkers: this
-                # block's term of the force series.  Only this
-                # (num_nuc, 3) reduction is kept per block.
-                # (Errors formed within each block, from each
-                # walker's few steps, miss the correlation
-                # between blocks and came out several times too
-                # small; every error now comes from binning the
-                # block series below.)
+                # This block's term of the force series: the mean
+                # over all its samples, for a secondary state the
+                # ratio of block sums sum w X(T R) / sum w (the
+                # PGCS estimator, ratio bias O(1 / samples per
+                # block)).  A mean of per-walker ratios, over each
+                # walker's few steps, carried a larger ratio bias.
+                # Only this (num_nuc, 3) reduction is kept per
+                # block; every error comes from the block series.
                 if frag_w is None:
-                    xbar = grd_tot_sw.mean(axis=0)
-                else:
-                    xbar = jnp.einsum(
-                        'sw,swnk->wnk', frag_w, grd_tot_sw,
-                    ) / frag_w.sum(axis=0)[:, None, None]
-                grd_blockmean_list[state_label].append(
-                    xbar.mean(axis=0)
-                )
+                    grd_blockmean_list[state_label].append(
+                        grd_tot_sw.mean(axis=0).mean(axis=0)
+                    )
+                    grd_ee_en_sum[state_label] = (
+                        grd_ee_en_sum[state_label]
+                        + grd_ee_en.sum(axis=0)
+                    )
+                    grd_ke_sum[state_label] = (
+                        grd_ke_sum[state_label]
+                        + grd_ke.sum(axis=0)
+                    )
+                    grd_pulay_sum[state_label] = (
+                        grd_pulay_sum[state_label]
+                        + grd_pulay.sum(axis=0)
+                    )
+                    valid_samples_count[state_label] += (
+                        local_energies.shape[0]
+                    )
+                    continue
 
-                grd_ee_en_sum[state_label] = (
-                    grd_ee_en_sum[state_label]
-                    + grd_ee_en.sum(axis=0)
+                w_blk = frag_w.sum()
+                grd_blockmean_list[state_label].append(
+                    jnp.einsum('sw,swnk->nk', frag_w, grd_tot_sw)
+                    / w_blk
                 )
-                grd_ke_sum[state_label] = (
-                    grd_ke_sum[state_label]
-                    + grd_ke.sum(axis=0)
-                )
-                grd_pulay_sum[state_label] = (
-                    grd_pulay_sum[state_label]
-                    + grd_pulay.sum(axis=0)
-                )
-                valid_samples_count[state_label] += (
-                    local_energies.shape[0]
-                )
+                # The ee+eN / KE / Pulay rows of a secondary state
+                # are its means weighted by w over all analysed
+                # samples, as in the grouped layout.
+                for acc_, x_ in ((grd_ee_en_sum, grd_ee_en),
+                                 (grd_ke_sum, grd_ke),
+                                 (grd_pulay_sum, grd_pulay)):
+                    acc_[state_label] = acc_[state_label] + jnp.einsum(
+                        'sw,swnk->nk', frag_w, x_,
+                    )[None]
+                valid_samples_count[state_label] += float(w_blk)
 
         # --- Per-state post-loop averaging + report ---
         # ``num_nuc`` is reused below and is constant

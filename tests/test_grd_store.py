@@ -4,14 +4,12 @@ The grouped layout keeps per-(block, walker group, state) float64 sums
 instead of every sample.  The post-processing must give the same
 energies, forces, error bars, ESS/N, offsets and BLUE weights from it:
 
-* with one walker per group, exactly (to round-off) those of the
-  samples layout, every line of both logs except the ee+eN / KE /
-  Pulay rows of secondary states, which the grouped layout prints
-  weighted by w;
-* with fewer groups, the same for everything built from per-block
-  sums (all energies, the reference force, weights, offsets), while a
-  secondary state's force changes only through its weighted mean being
-  taken per group rather than per walker;
+* for any number of groups, every line of both logs agrees with the
+  samples layout to round-off: every estimate is formed from per-block
+  sums (a secondary state's force from the PGCS ratio of block sums
+  sum w X / sum w), and those do not depend on the grouping;
+* the samples reader's secondary-state force is that block-level ratio
+  (checked against a direct evaluation from the per-sample data);
 * the Pulay difference <w E_L g> - E_V <w g> keeps its precision with
   E_L around -100 Ha.
 """
@@ -75,48 +73,65 @@ def files(tmp_path_factory):
     src = str(d / 'syn')
     _write_file(src + '.grd.h5')
     out = {'samples': src}
-    for g in (N_WALKERS, 3):
+    for g in (N_WALKERS, 3, 1):
         out[g] = str(d / f'g{g}')
         group_grd_file(src + '.grd.h5', out[g] + '.grd.h5', num_groups=g)
     return out
 
 
+@pytest.mark.parametrize('groups', [N_WALKERS, 3, 1])
 @pytest.mark.parametrize('equil_cutoff', [0, 'auto'])
-def test_one_walker_per_group_reproduces_samples(files, equil_cutoff):
+def test_grouped_reproduces_samples(files, groups, equil_cutoff):
     a = _post(files['samples'], equil_cutoff=equil_cutoff)
-    b = _post(files[N_WALKERS], equil_cutoff=equil_cutoff)
+    b = _post(files[groups], equil_cutoff=equil_cutoff)
     np.testing.assert_allclose(b['energy'][0], a['energy'][0],
                                rtol=0, atol=1e-13)
     for k in range(2):
         np.testing.assert_allclose(np.asarray(b['force'][0][k]),
                                    np.asarray(a['force'][0][k]),
                                    rtol=0, atol=1e-13)
+    # every line of both logs, to round-off
     _assert_roundoff(_diff(a['energy'][1], b['energy'][1]))
-    # only the component rows (2 atoms x ee+eN/KE/Pulay) of the two
-    # secondary states differ, and other lines at round-off
-    d = _diff(a['force'][1], b['force'][1])
-    comp = [ln for ln in d
-            if re.match(r'^[-+]\s*\[{1,2}[-\d. ]+\]{1,2}$', ln)]
-    assert len(comp) == 2 * len(LABELS) * 3 * N_NUC
-    _assert_roundoff([ln for ln in d if ln not in comp])
+    _assert_roundoff(_diff(a['force'][1], b['force'][1]))
 
 
-def test_fewer_groups(files):
-    a = _post(files['samples'])
-    b = _post(files[3])
-    # energies, weights, offsets: per-block sums, unchanged
-    np.testing.assert_allclose(b['energy'][0], a['energy'][0],
-                               rtol=0, atol=1e-13)
-    assert _diff(a['energy'][1], b['energy'][1]) == []
+def _force_rows(text, k):
+    """Printed force rows (Fx, Fy, Fz per atom) of secondary state k."""
+    part = text.split('--- Secondary state')[1 + k]
+    m = re.search(r'Total forces \(-gradients\)\n((?:.*\n){%d})'
+                  % N_NUC, part)
+    return np.array([[float(v) for v in re.findall(
+        r'(\S+) ±', ln.split(None, 1)[1])] for ln in
+        m.group(1).splitlines()])
 
-    def cs_lines(t):
-        return [ln for ln in t.splitlines()
-                if ln.startswith(('Correlated sampling', '  1:'))]
-    assert cs_lines(a['force'][1]) == cs_lines(b['force'][1])
-    # the reference force rows are identical
-    ref_a = a['force'][1].split('--- Secondary state')[0]
-    ref_b = b['force'][1].split('--- Secondary state')[0]
-    assert _diff(ref_a, ref_b) == []
+
+def test_samples_secondary_force_is_block_ratio(files):
+    # the force of a secondary state from the per-sample data: per
+    # block, sum w X(T R) / sum w over all its samples, averaged over
+    # blocks
+    pre = files['samples']
+    with h5py.File(pre + '.grd.h5', 'r') as f:
+        nn = f['grd_nn'][()]
+        bl = range(N_BLOCKS)
+        e_v = np.mean([f['local_energies'][f'{b}'][()] for b in bl])
+        rows = {}
+        for lab in LABELS:
+            blk = []
+            for b in bl:
+                bcs = f'{b}'
+                w = f['fragment_weights'][lab][bcs][()]
+                e_t = f['local_energies'][lab][bcs][()]
+                x = (nn + f['grd_ee_en'][lab][bcs][()]
+                     + f['grd_ke'][lab][bcs][()]
+                     + 2.0 * (e_t - e_v)[:, None, None]
+                     * f['grd_logpsi'][lab][bcs][()])
+                blk.append(np.einsum('k,knc->nc', w, x) / w.sum())
+            rows[lab] = -np.mean(blk, axis=0)
+    text = _post(pre)['force'][1]
+    # secondary states are printed in sorted order
+    for i, lab in enumerate(sorted(LABELS)):
+        np.testing.assert_allclose(_force_rows(text, i), rows[lab],
+                                   rtol=1e-5, atol=1e-6)
 
 
 def test_select_cs_states_same(files):
