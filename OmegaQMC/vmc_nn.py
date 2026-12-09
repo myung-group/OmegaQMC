@@ -15,6 +15,7 @@ directly.
 """
 
 import sys
+import warnings
 import time
 from datetime import datetime
 from statistics import mean, stdev
@@ -22,13 +23,14 @@ from statistics import mean, stdev
 
 import jax
 import jax.numpy as jnp
+import h5py
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 
 from .psi.nn.adapter import make_nn_log_psi
 from .constants import MIN_DIST_THRESHOLD
 from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
-                        set_grd_storage_attrs)
+                        set_grd_storage_attrs, set_inradius_attrs)
 from .utils import (
     do_binning_analysis,
     stop_file_found,
@@ -41,7 +43,9 @@ from .symm.fragments import (
     build_frag_transform_data,
     build_frag_symmops,
     build_single_frag_combos,
+    check_inradius_scale,
     make_apply_single_frag_symmop,
+    report_frag_inradii,
 )
 
 # VMC hyperparameters (matching vmc_gto)
@@ -153,7 +157,7 @@ class _VMCDriverNN:
         ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=None, nn_dtype='float32', force_warp=None,
         backward='auto', grd_storage='grouped',
-        grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
+        grd_num_groups=DEFAULT_GRD_NUM_GROUPS, inradius_scale=1.0,
     ):
         from .observables.force import FORCE_WARPS_NN
         self.grd_storage = grd_storage
@@ -209,10 +213,17 @@ class _VMCDriverNN:
                 frag_ids, frag_symmops,
             )
         )
+        self.inradius_scale = check_inradius_scale(inradius_scale)
         (frag_centroids, frag_inradii,
          frag_Vh, _is_planar) = build_frag_transform_data(
             mol_info, nuc_crds, frag_symmops=frag_symmops,
+            inradius_scale=self.inradius_scale,
         )
+        self.frag_inradii = frag_inradii
+        report_frag_inradii(
+            frag_ids, frag_centroids, frag_inradii,
+            self.inradius_scale, nuc_crds,
+            getattr(mol_info, 'map_nuc_frag', None))
         self._apply_single_frag_symmop = (
             make_apply_single_frag_symmop(
                 frag_centroids, frag_Vh, frag_inradii,
@@ -604,7 +615,6 @@ class _VMCDriverNN:
 
         # --- Force setup ---
         if compute_gradients:
-            import h5py
             import pathlib
             from .observables.force import (
                 vmc_nn_gradients_fast_warp,
@@ -652,6 +662,9 @@ class _VMCDriverNN:
                 f.attrs['mo_relax'] = False
                 set_grd_storage_attrs(
                     f, self.grd_storage, self.grd_num_groups)
+                set_inradius_attrs(
+                    f, self.inradius_scale, self.frag_ids,
+                    self.frag_inradii)
                 f.create_dataset(
                     'grd_nn', data=grd_nn,
                 )
@@ -1157,6 +1170,14 @@ class _VMCDriverNN:
 
         from .psi.nn.checkpoint import append_vmc_results
         append_vmc_results(self.ofname_chkpt, result)
+        try:
+            with h5py.File(self.ofname_chkpt, 'a') as f:
+                set_inradius_attrs(
+                    f['vmc'], self.inradius_scale, self.frag_ids,
+                    self.frag_inradii)
+        except Exception as e:      # metadata only
+            warnings.warn(f"could not record the in-radii in "
+                          f"{self.ofname_chkpt}: {e}", stacklevel=2)
         if verbose >= 1:
             print(f"VMC results written to {self.ofname_chkpt}")
 
@@ -1167,7 +1188,7 @@ def get_vmc_nn_func(
     mol_info, config, init_key, prefix='vmc',
     symmop_list=None, nn_dtype='float32', force_warp=None,
     backward='auto', grd_storage='grouped',
-    grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
+    grd_num_groups=DEFAULT_GRD_NUM_GROUPS, inradius_scale=1.0,
 ):
     """Construct a VMC driver for NN wavefunctions.
 
@@ -1240,6 +1261,13 @@ def get_vmc_nn_func(
             :mod:`OmegaQMC.grd_store`).
         grd_num_groups: Walker groups per block of the grouped
             layout.  Default 100.
+        inradius_scale: Factor multiplying the in-radius rho_f of
+            every fragment in the fragment-local PGCS map, as for
+            :func:`~OmegaQMC.vmc_gto.get_vmc_gto_func`.  Default
+            1.0, the Voronoi in-radius.  The effective radii are
+            printed at setup and recorded with the scale in the
+            attributes of ``<prefix>.grd.h5`` and of the ``vmc``
+            group of ``<prefix>.chk.h5``.
 
     Returns:
         :class:`_VMCDriverNN` instance.  Call it with
@@ -1254,10 +1282,12 @@ def get_vmc_nn_func(
     fname_stop = prefix + ".STOP"
 
     check_grd_storage(grd_storage, grd_num_groups)
+    inradius_scale = check_inradius_scale(inradius_scale)
     return _VMCDriverNN(
         mol_info, config, init_key,
         ofname_chkpt, ofname_grd, fname_stop,
         symmop_list=symmop_list, nn_dtype=nn_dtype,
         force_warp=force_warp, backward=backward,
         grd_storage=grd_storage, grd_num_groups=grd_num_groups,
+        inradius_scale=inradius_scale,
     )

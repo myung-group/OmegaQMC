@@ -211,7 +211,102 @@ def _geometric_symmetry_frame(frag_nuc, charges, centroid,
     return jnp.asarray(best_V)
 
 
-def build_frag_transform_data(mol, nuc_crds, frag_symmops=None):
+def check_inradius_scale(inradius_scale):
+    """Validate the in-radius scale; returns it as a float.
+
+    Raises ``ValueError`` unless it is a finite positive number.
+    """
+    try:
+        s = float(inradius_scale)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"inradius_scale must be a positive number, got "
+            f"{inradius_scale!r}") from None
+    if not (np.isfinite(s) and s > 0.0):
+        raise ValueError(
+            f"inradius_scale must be finite and positive, got {s!r}")
+    return s
+
+
+def scale_frag_inradii(inradii, inradius_scale):
+    """In-radii ``rho_f`` of the fragment-local map at a given scale.
+
+    Every finite Voronoi in-radius is multiplied by
+    *inradius_scale*; an infinite one (a single-fragment molecule)
+    stays infinite whatever the scale.  Returns a float64 numpy
+    array.
+
+    A scale above 1 makes neighbouring in-spheres overlap and can
+    put another fragment's nuclei inside a sphere.  The map of one
+    secondary state still transforms the electrons of a single
+    fragment's sphere only, by an orthogonal operation about that
+    fragment's centroid, which maps the sphere onto itself: each
+    electron's map is a bijection with unit Jacobian whatever the
+    other spheres are, so overlap is allowed.  It only lowers the
+    weights psi^2(TR) / psi^2(R) when the sphere reaches the
+    electrons of a neighbour.
+    """
+    r = np.asarray(inradii, dtype=np.float64).copy()
+    s = check_inradius_scale(inradius_scale)
+    finite = np.isfinite(r)
+    r[finite] *= s
+    return r
+
+
+def report_frag_inradii(frag_ids, frag_centroids, frag_inradii,
+                        inradius_scale, nuc_crds=None,
+                        map_nuc_frag=None, file=None):
+    """Print the effective in-radius of each fragment.
+
+    With more than one fragment, also prints an info line for each
+    pair of overlapping in-spheres and for each sphere that contains
+    a nucleus of another fragment (needs *nuc_crds* and
+    *map_nuc_frag*).  Neither is an error (see
+    :func:`scale_frag_inradii`).  Never raises.
+    """
+    try:
+        c = np.asarray(frag_centroids, dtype=np.float64)
+        r = np.asarray(frag_inradii, dtype=np.float64)
+        ids = list(frag_ids)
+        if len(ids) != len(r):
+            ids = list(range(len(r)))
+        cells = ", ".join(
+            f"{fid}: {'inf' if not np.isfinite(x) else f'{x:.4f}'}"
+            for fid, x in zip(ids, r))
+        print(f"ℹ️\tFragment in-radii rho_f (bohr; scale "
+              f"{float(inradius_scale):g} x Voronoi): {cells}",
+              file=file)
+        if len(r) < 2:
+            return
+        for i in range(len(r)):
+            for j in range(i + 1, len(r)):
+                d = float(np.linalg.norm(c[i] - c[j]))
+                if r[i] + r[j] > d * (1.0 + 1e-12):
+                    print(f"ℹ️\tIn-spheres of fragments "
+                          f"{ids[i]} and {ids[j]} overlap "
+                          f"({r[i]:.4f} + {r[j]:.4f} > {d:.4f} bohr);"
+                          " each secondary state maps one fragment's "
+                          "sphere, so the map stays a bijection with "
+                          "unit Jacobian", file=file)
+        if nuc_crds is None or map_nuc_frag is None:
+            return
+        x = np.asarray(nuc_crds, dtype=np.float64)
+        owner = list(map_nuc_frag)
+        for i, fid in enumerate(ids):
+            inside = [a for a in range(len(x))
+                      if owner[a] != fid
+                      and np.linalg.norm(x[a] - c[i]) <= r[i]]
+            if inside:
+                print(f"ℹ️\tThe in-sphere of fragment {fid} "
+                      f"contains nuclei {inside} of other fragments; "
+                      "electrons near them are moved too, which lowers "
+                      "the image weights", file=file)
+    except Exception as e:      # diagnostic only
+        warnings.warn(f"report_frag_inradii failed: {e}", stacklevel=2)
+
+
+def build_frag_transform_data(mol, nuc_crds, frag_symmops=None,
+                              inradius_scale=1.0):
     """Precompute per-fragment data for symmetry transforms.
 
     Covers rotations (e.g. ``Rz180``), reflections, and
@@ -234,6 +329,11 @@ def build_frag_transform_data(mol, nuc_crds, frag_symmops=None):
         distorted fragment — e.g. a slightly asymmetric
         water is detected as Cs yet still has ``Rz180``
         applied).
+    inradius_scale : float, optional
+        Factor multiplying every finite in-radius ``mol.inradii``
+        (the Voronoi in-radius, half the distance to the nearest
+        other fragment centroid); see :func:`scale_frag_inradii`.
+        The default 1.0 keeps the Voronoi in-radii exactly.
 
     Returns
     -------
@@ -347,7 +447,7 @@ def build_frag_transform_data(mol, nuc_crds, frag_symmops=None):
 
     return (
         jnp.stack(centroids_list),
-        jnp.array(inradii_list),
+        jnp.asarray(scale_frag_inradii(inradii_list, inradius_scale)),
         jnp.stack(Vh_list),
         jnp.array(is_planar_list, dtype=jnp.bool_),
     )
@@ -624,7 +724,9 @@ def make_apply_single_frag_symmop(
     whole system, which is why the correlated-sampling estimators
     reweight it by ``psi^2(R') / psi^2(R)``.  The map is
     volume-preserving inside and outside the sphere, so no Jacobian
-    factor is needed.
+    factor is needed.  Only the sphere of fragment ``f`` enters, so
+    this holds whether or not the spheres of different fragments
+    overlap (``inradius_scale > 1``; see :func:`scale_frag_inradii`).
 
     Args:
         frag_centroids, frag_Vh, frag_inradii: From

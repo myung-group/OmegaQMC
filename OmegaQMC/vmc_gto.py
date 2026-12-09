@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 # from functools import partial
 import h5py
+import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 
 from .psi.gto import (
@@ -32,7 +33,10 @@ from .symm.fragments import (
     build_frag_transform_data,
     build_frag_symmops,
     build_single_frag_combos,
+    check_inradius_scale,
     make_apply_single_frag_symmop,
+    report_frag_inradii,
+    scale_frag_inradii,
 )
 from .observables.force import (
     vmc_gto_gradients,
@@ -46,7 +50,9 @@ from .symm.point_groups import (auto_symmetrize_molecule,
 # from .constants import CHEMICAL_ACCURACY
 from .constants import MIN_DIST_THRESHOLD
 from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
-                        resolve_restart_storage, set_grd_storage_attrs)
+                        resolve_restart_inradius_scale,
+                        resolve_restart_storage, set_grd_storage_attrs,
+                        set_inradius_attrs)
 
 # VMC hyperparameters
 TARGET_ACCEPTANCE_RATE = 0.4
@@ -686,7 +692,8 @@ class _VMCDriverGTO:
                  trial=None,
                  jastrow_config=None,
                  grd_storage='grouped',
-                 grd_num_groups=DEFAULT_GRD_NUM_GROUPS):
+                 grd_num_groups=DEFAULT_GRD_NUM_GROUPS,
+                 inradius_scale=1.0):
         # --- Store state ---
         self.mf = mf
         self.grd_storage = grd_storage
@@ -706,10 +713,16 @@ class _VMCDriverGTO:
         self.fname_stop = fname_stop
         self.timestamp_init = timestamp_init
 
-        # Unpack frag_transform_data
+        # Unpack frag_transform_data.  Its in-radii are the Voronoi
+        # ones (scale 1); the map uses them times inradius_scale.
         frag_centroids, frag_inradii, frag_Vh, frag_is_planar \
             = frag_transform_data
         self.frag_centroids = frag_centroids
+        self.frag_inradii_voronoi = np.asarray(frag_inradii,
+                                               dtype=np.float64)
+        self.inradius_scale = check_inradius_scale(inradius_scale)
+        frag_inradii = jnp.asarray(scale_frag_inradii(
+            self.frag_inradii_voronoi, self.inradius_scale))
         self.frag_inradii = frag_inradii
         self.frag_Vh = frag_Vh
         self.frag_is_planar = frag_is_planar
@@ -1506,6 +1519,22 @@ class _VMCDriverGTO:
         if compute_gradients and mode_restart:
             grd_storage, grd_num_groups = resolve_restart_storage(
                 ofname_grd, grd_storage, grd_num_groups)
+        # In-spheres of the PGCS map; a restart keeps the file's.
+        inradius_scale = self.inradius_scale
+        frag_inradii = self.frag_inradii
+        apply_single_frag_symmop = self._apply_single_frag_symmop
+        if compute_gradients and mode_restart:
+            inradius_scale = resolve_restart_inradius_scale(
+                ofname_grd, inradius_scale)
+            if inradius_scale != self.inradius_scale:
+                frag_inradii = jnp.asarray(scale_frag_inradii(
+                    self.frag_inradii_voronoi, inradius_scale))
+                apply_single_frag_symmop = make_apply_single_frag_symmop(
+                    self.frag_centroids, self.frag_Vh, frag_inradii)
+                report_frag_inradii(
+                    self.frag_ids, self.frag_centroids, frag_inradii,
+                    inradius_scale, self.nuc_crds,
+                    getattr(mf.mol, 'map_nuc_frag', None))
         if compute_gradients and not mode_restart:
             p = pathlib.Path(ofname_grd)
             if p.exists():
@@ -1521,6 +1550,8 @@ class _VMCDriverGTO:
                 # torque diagnostic.
                 f.attrs['mo_relax'] = bool(self.mo_relax)
                 set_grd_storage_attrs(f, grd_storage, grd_num_groups)
+                set_inradius_attrs(f, inradius_scale, self.frag_ids,
+                                   frag_inradii)
                 f.create_dataset('grd_nn', data=grd_nn)
                 g = f.create_group("system")
                 asym = [mf.mol.atom_symbol(i) for i in range(num_nuc)]
@@ -1601,7 +1632,7 @@ class _VMCDriverGTO:
                     grad_kernels['vmc_gradient_batch'],
                     grad_kernels['log_psi_batch'],
                     grad_kernels['local_energy_batch'],
-                    self._apply_single_frag_symmop,
+                    apply_single_frag_symmop,
                     param_response_batch=(
                         grad_kernels['param_response_batch']
                     ),
@@ -1661,6 +1692,8 @@ class _VMCDriverGTO:
                              data=float(mc_stepsize))
             f.create_dataset('walkers', data=sampled_walkers[-1, :, :, :])
             f["timestamps"].create_dataset("end", data=str(timestamp_fin))
+            set_inradius_attrs(f["system"], inradius_scale, self.frag_ids,
+                               frag_inradii)
 
 
 def get_vmc_gto_func(mf,
@@ -1676,7 +1709,8 @@ def get_vmc_gto_func(mf,
                      trial: dict | None = None,
                      jastrow_config: dict | None = None,
                      grd_storage: str = 'grouped',
-                     grd_num_groups: int = DEFAULT_GRD_NUM_GROUPS):
+                     grd_num_groups: int = DEFAULT_GRD_NUM_GROUPS,
+                     inradius_scale: float = 1.0):
     """Construct a callable VMC driver for the given mean-field object.
 
     Assembles the trial wave function (Slater determinant + Jastrow factor
@@ -1779,6 +1813,22 @@ def get_vmc_gto_func(mf,
     grd_num_groups : int, optional
         Number of contiguous walker groups per block of the grouped
         layout.  Default 100.
+    inradius_scale : float, optional
+        Factor multiplying the in-radius rho_f of every fragment in
+        the fragment-local PGCS map, which applies a secondary
+        state's operation to the electrons within rho_f of the
+        fragment's centroid only.  The default 1.0 keeps the Voronoi
+        in-radius, half the distance to the nearest other fragment
+        centroid; a single-fragment molecule has rho_f = inf at any
+        scale.  A scale above 1 makes neighbouring spheres overlap,
+        which is allowed: each secondary state maps one fragment's
+        sphere onto itself, so the map stays a bijection with unit
+        Jacobian (see
+        :func:`~OmegaQMC.symm.fragments.scale_frag_inradii`).  The
+        effective radii are printed at setup and recorded with the
+        scale in the attributes of ``<prefix>.grd.h5`` and of the
+        ``system`` group of ``<prefix>.chk.h5``.  A restart keeps
+        the scale of the gradient file it extends.
 
     Returns
     -------
@@ -1832,10 +1882,15 @@ def get_vmc_gto_func(mf,
     params_corr = _validate_params_corr(params_corr, mf)
     params_cusp = _build_cusp_params(mf, cusp_scheme, mf.mol.natm)
 
+    inradius_scale = check_inradius_scale(inradius_scale)
     nuc_crds = jnp.array(mf.mol.atom_coords(unit='Bohr'))
     frag_transform_data = build_frag_transform_data(
         mf.mol, nuc_crds, frag_symmops=frag_symmops,
     )
+    report_frag_inradii(
+        frag_ids, frag_transform_data[0],
+        scale_frag_inradii(frag_transform_data[1], inradius_scale),
+        inradius_scale, nuc_crds, getattr(mf.mol, 'map_nuc_frag', None))
 
     timestamp_init = datetime.now()
     print("Begin time: {}".format(timestamp_init))
@@ -1852,4 +1907,5 @@ def get_vmc_gto_func(mf,
                          trial=trial,
                          jastrow_config=jastrow_config,
                          grd_storage=grd_storage,
-                         grd_num_groups=grd_num_groups)
+                         grd_num_groups=grd_num_groups,
+                         inradius_scale=inradius_scale)
