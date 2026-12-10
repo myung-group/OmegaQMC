@@ -1,3 +1,4 @@
+import os
 import sys
 import pathlib
 import pickle
@@ -1392,9 +1393,13 @@ class _VMCDriverGTO:
                                             walker_keys_sharding)
                       if do_basin else None)
 
-        base_batch_size = 500
+        # TEST: the cap on the gradient batch can be set
+        # with the environment variable OMEGAQMC_GRAD_BATCH_CAP (default 1000);
+        # the memory planner below still lowers the batch if it does not fit.
+        grad_batch_cap = int(os.environ.get("OMEGAQMC_GRAD_BATCH_CAP", "1000"))
+        base_batch_size = max(500, grad_batch_cap)
         memory_factor = max(1, nelec * num_nuc // 1000)
-        batch_size = min(50, base_batch_size // memory_factor)
+        batch_size = min(grad_batch_cap, base_batch_size // memory_factor)
 
         # Pre-flight device-memory check at the real kernel shapes.
         # May lower batch_size; returns the gradient-phase kernels
