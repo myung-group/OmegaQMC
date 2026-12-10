@@ -51,9 +51,11 @@ from pyscf.data.nist import BOHR          # Angstrom per Bohr
 
 from ..grd_store import (
     DEFAULT_GRD_NUM_GROUPS,
+    PGCS_SCREEN_THRESHOLD,
     GroupedReader,
     file_block_nums,
     file_combo_labels,
+    old_fallback_lines,
     grd_storage_of,
     write_block,
 )
@@ -70,7 +72,36 @@ from ..utils import (
     select_cs_states,
 )
 
-PSI2_RATIO_THRESHOLD = 1e-4
+# Screen of the PGCS secondary-state samples (see _screen_image).
+PSI2_RATIO_THRESHOLD = PGCS_SCREEN_THRESHOLD
+
+
+def _screen_image(log_psi_trans, log_psi_orig, batch_trans, batch_orig):
+    """Weights of one batch of PGCS images, with the zero-weight screen.
+
+    Returns ``(batch, weight)``: the image ``T R`` with weight
+    ``psi^2(T R) / psi^2(R)`` where that ratio is finite and above
+    :data:`PSI2_RATIO_THRESHOLD`, else ``R`` with weight 0.  Taking
+    ``R`` keeps a pathological image (an electron on a nucleus) from
+    putting inf or nan into the force terms, and weight 0 removes the
+    sample from every estimate ``sum w X / sum w``.  The screen drops
+    at most a fraction :data:`PSI2_RATIO_THRESHOLD` of the probability
+    mass (the region where ``psi^2(T R) <= t psi^2(R)`` has mass at
+    most ``t``).  An earlier version gave screened samples weight 1
+    at ``R``, mixing reference samples into the image estimates.
+    """
+    psi2_ratio = jnp.exp(2.0 * (log_psi_trans - log_psi_orig))
+    safe = jnp.isfinite(psi2_ratio) & (psi2_ratio > PSI2_RATIO_THRESHOLD)
+    batch = jnp.where(safe[:, None, None], batch_trans, batch_orig)
+    return batch, jnp.where(safe, psi2_ratio, 0.0)
+
+
+def _weighted_block_energy(w, e_loc):
+    """``sum w E_L / sum w`` of one block; ``nan`` if ``sum w = 0``."""
+    sw = float(jnp.sum(w))
+    if not sw > 0.0:
+        return float('nan')
+    return float(jnp.sum(w * e_loc)) / sw
 
 # Space-warp choices for the nuclear-force estimators.  ``None`` is no
 # warp (the no-SWCT estimator, NN only); ``'swct'`` differentiates
@@ -1107,7 +1138,7 @@ def _write_grouped_and_energies(ofname_grd, block_cnt, num_groups,
         write_block(f, block_cnt, num_groups, local_energies,
                     ref_terms, combo_terms)
     return {
-        label: float(jnp.sum(t[3] * t[4]) / jnp.sum(t[3]))
+        label: _weighted_block_energy(t[3], t[4])
         for label, t in combo_terms.items()
     }
 
@@ -1254,16 +1285,10 @@ def save_nn_gradients(
                     batch_w, frag_pos,
                     symmetry_operations_map[op],
                 )
-                log_psi_trans = log_psi_batch(batch_trans)
-                psi2_ratio = jnp.exp(
-                    2.0 * (log_psi_trans - log_psi_orig)
-                )
-                safe = (psi2_ratio > PSI2_RATIO_THRESHOLD)
-                batch_trans = jnp.where(
-                    safe[:, None, None],
+                batch_trans, weight = _screen_image(
+                    log_psi_batch(batch_trans), log_psi_orig,
                     batch_trans, batch_w,
                 )
-                weight = jnp.where(safe, psi2_ratio, 1.0)
 
                 g_ee_en_t, g_ke_t, g_lp_t = (
                     nn_gradient_batch(batch_trans)
@@ -1386,9 +1411,7 @@ def save_nn_gradients(
     for _, _, label in single_frag_combos:
         c_E = jnp.concatenate(combo_E_local[label])
         w = jnp.concatenate(combo_weights[label])
-        combo_block_E[label] = float(
-            jnp.sum(w * c_E) / jnp.sum(w)
-        )
+        combo_block_E[label] = _weighted_block_energy(w, c_E)
     return combo_block_E
 
 
@@ -1520,20 +1543,11 @@ def save_gto_gradients(
                 symmetry_operations_map[op],
             )
 
-            # Screen: fall back where |ψ|² drops
-            log_psi_trans = log_psi_batch(
-                batch_trans,
-            )
-            psi2_ratio = jnp.exp(2.0 * (log_psi_trans - log_psi_orig))
-            safe = (psi2_ratio > PSI2_RATIO_THRESHOLD)
-            batch_trans = jnp.where(
-                safe[:, None, None],
+            # Weight |psi(TR)|^2 / |psi(R)|^2 (unit Jacobian); the
+            # screened samples get weight 0 at R
+            batch_trans, weight = _screen_image(
+                log_psi_batch(batch_trans), log_psi_orig,
                 batch_trans, batch_orig,
-            )
-
-            # Weight: J * |ψ(r')|²/|ψ(r)|²
-            weight = jnp.where(
-                safe, psi2_ratio, 1.0,
             )
 
             g_ee, g_en, g_ke, g_logpsi = (vmc_gradient_batch(batch_trans))
@@ -1710,7 +1724,7 @@ def save_gto_gradients(
             combo_E_local[label],
         )
         w = combo_weights_all[label]
-        combo_block_E[label] = float(jnp.sum(w * c_E) / jnp.sum(w))
+        combo_block_E[label] = _weighted_block_energy(w, c_E)
     return combo_block_E
 
 
@@ -2388,6 +2402,9 @@ def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
     samples layout uses, so both layouts agree for any grouping
     (for the reference state, w = 1, it is the flat block mean).
 
+    A state whose weights sum to zero in the block (all its samples
+    screened) has a ``nan`` block mean.
+
     Returns
     -------
     dict
@@ -2412,8 +2429,10 @@ def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
         pul = 2.0 * (vec['sum_w_e_grd_logpsi'][k]
                      + (c - enr_mean) * vec['sum_w_grd_logpsi'][k])
         w_sum = float(sw.sum())
-        bmean = (w_sum * nn + ee.sum(axis=0) + ke.sum(axis=0)
-                 + pul.sum(axis=0)) / w_sum
+        # undefined (nan) when every sample of the block is screened
+        bmean = ((w_sum * nn + ee.sum(axis=0) + ke.sum(axis=0)
+                  + pul.sum(axis=0)) / w_sum if w_sum > 0.0
+                 else np.full_like(nn, np.nan))
         cs = None
         if label is not None:
             cs = (w_sum,
@@ -2464,10 +2483,13 @@ def _cs_diagnostic_lines(label, acc, stats):
     """
     if not stats['n'] > 0 or not stats['mean_w'] > 0.0:
         return ["Correlated sampling: no weights to analyse"]
+    scr = stats.get('screened', float('nan'))
     lines = [
         f"Correlated sampling: mean w = {stats['mean_w']:.6g},"
         f" max w / sum w = {stats['max_frac']:.3e},"
-        f" ESS/N = {stats['ess']:.4f} (N = {stats['n']})",
+        f" ESS/N = {stats['ess']:.4f} (N = {stats['n']}),"
+        + (f" screened (w = 0) {100.0 * scr:.4g}%" if scr == scr
+           else " screened n/a"),
     ]
     if not acc['has_el']:
         lines.append(
@@ -2513,6 +2535,7 @@ def postproc_h5_pgcs(
         ess_min: float | None = CS_ESS_MIN,
         project_sum_rules: bool | str = "auto",
         project_torque: bool = False,
+        check_old_fallback: bool = False,
 ) -> jnp.ndarray:
     """Post-process VMC gradient data to obtain \
 nuclear forces using PGCS.
@@ -2641,6 +2664,14 @@ nuclear forces using PGCS.
         the file records ``mo_relax=True``; otherwise a warning is
         issued and the projection stays translational.  Default
         ``False``.
+    check_old_fallback : bool, optional
+        When ``True``, flag the samples of the earlier PGCS fallback
+        (weight 1 at ``R`` for ``psi^2(TR)/psi^2(R) <= 1e-4``) in the
+        blocks written before the zero-weight screen, and print each
+        state's flagged fraction with its ESS/N and mean w as stored
+        and with the flagged weights set to 0 (see
+        :func:`OmegaQMC.grd_store.old_fallback_stats`; samples layout
+        only).  It does not change the estimates.  Default ``False``.
 
     Returns
     -------
@@ -3126,10 +3157,13 @@ nuclear forces using PGCS.
                     )
                     continue
 
-                w_blk = frag_w.sum()
+                # undefined (nan) when every sample of the block
+                # is screened (weight 0)
+                w_blk = float(frag_w.sum())
                 grd_blockmean_list[state_label].append(
                     jnp.einsum('sw,swnk->nk', frag_w, grd_tot_sw)
-                    / w_blk
+                    / w_blk if w_blk > 0.0
+                    else jnp.full_like(grd_nn, jnp.nan)
                 )
                 # The ee+eN / KE / Pulay rows of a secondary state
                 # are its means weighted by w over all analysed
@@ -3156,10 +3190,18 @@ nuclear forces using PGCS.
         # entering it (the reference alone when nothing is
         # combined); it is also the fallback bin size of a
         # non-finite kappa.
+        # A state with an undefined (nan) block, where its weights
+        # sum to zero, is not analysed; select_cs_states has
+        # dropped it from the BLUE.
         comp_kappa = {}
+        zero_w_blocks = {}
         for s in states:
             if valid_samples_count[s] > 0 and grd_blockmean_list[s]:
                 ser = np.asarray(jnp.stack(grd_blockmean_list[s]))
+                bad = ~np.isfinite(ser.reshape(len(ser), -1)).all(1)
+                if bad.any():
+                    zero_w_blocks[s] = (int(bad.sum()), len(ser))
+                    continue
                 comp_kappa[s] = block_kappas(
                     ser.reshape(len(ser), -1), nan_to=None,
                 ).reshape(num_nuc, 3)
@@ -3184,7 +3226,15 @@ nuclear forces using PGCS.
 
         for state_label in states:
             vsc = valid_samples_count[state_label]
-            if vsc > 0:
+            if state_label in zero_w_blocks:
+                nan3 = jnp.full_like(grd_nn, jnp.nan)
+                grd_ee_en = grd_ke = grd_pulay = nan3
+                grd_tot = grd_err = nan3
+                torque = jnp.full(3, jnp.nan)
+                net_err = np.full((2, 3), np.nan)
+                grd_block_series = None
+                state_bin_size = 1
+            elif vsc > 0:
                 grd_ee_en = (
                     grd_ee_en_sum[state_label] / vsc
                 )
@@ -3323,6 +3373,11 @@ nuclear forces using PGCS.
                         cs_stats[state_label],
                     ):
                         print(line, file=fout)
+                    if state_label in zero_w_blocks:
+                        nb, nt = zero_w_blocks[state_label]
+                        print(f"Not analysed: sum w = 0 in {nb} of"
+                              f" {nt} blocks (all samples screened);"
+                              " dropped from the BLUE", file=fout)
                 else:
                     print("\n--- Reference state ---",
                           file=fout)
@@ -3426,6 +3481,11 @@ nuclear forces using PGCS.
                 states, blue_states, cs_stats, ess_min,
             ):
                 print(line, file=fout)
+            if check_old_fallback:
+                for line in old_fallback_lines(
+                    f, combo_labels, block_nums,
+                ):
+                    print(line, file=fout)
 
         # --- Fragment-wise BLUE averaging of PGCS ---
         if atom_frag_map is not None and combo_labels:

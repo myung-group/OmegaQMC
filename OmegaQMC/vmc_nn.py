@@ -30,7 +30,8 @@ from jax.sharding import NamedSharding, PartitionSpec
 from .psi.nn.adapter import make_nn_log_psi
 from .constants import MIN_DIST_THRESHOLD
 from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
-                        set_grd_storage_attrs, set_inradius_attrs)
+                        set_grd_storage_attrs, set_inradius_attrs,
+                        set_pgcs_screen_attrs)
 from .utils import (
     do_binning_analysis,
     stop_file_found,
@@ -665,6 +666,7 @@ class _VMCDriverNN:
                 set_inradius_attrs(
                     f, self.inradius_scale, self.frag_ids,
                     self.frag_inradii)
+                set_pgcs_screen_attrs(f)
                 f.create_dataset(
                     'grd_nn', data=grd_nn,
                 )
@@ -1069,10 +1071,12 @@ class _VMCDriverNN:
                     grd_num_groups=self.grd_num_groups,
                 )
                 if combo_E:
-                    all_E = (
-                        [float(E_mean)]
-                        + list(combo_E.values())
-                    )
+                    # a state with no weight in the block has a
+                    # nan block energy
+                    all_E = [float(E_mean)] + [
+                        x for x in combo_E.values()
+                        if np.isfinite(x)
+                    ]
                     E_cs_b.append(
                         sum(all_E) / len(all_E),
                     )

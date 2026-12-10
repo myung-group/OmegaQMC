@@ -661,8 +661,14 @@ def select_cs_states(h5file, states, block_nums, ess_min=CS_ESS_MIN):
     sums ``sum_w``, ``sum_w2``, ``max_w`` and ``n`` in a file of the
     grouped layout, see :mod:`OmegaQMC.grd_store`).  A state with
     ``ESS/N < ess_min`` is dropped; the reference state ``None`` is
-    always kept.  Warns, and never raises, for every state that is
-    dropped or has ``ESS/N <`` :data:`CS_ESS_MIN`.
+    always kept.  A state whose weights sum to zero in any analysed
+    block (all its samples there screened, so that the block ratio
+    ``sum w X / sum w`` is ``nan``) is always dropped.  Warns, and
+    never raises, for every state that is dropped or has ``ESS/N <``
+    :data:`CS_ESS_MIN`, and once for a file written with the earlier
+    PGCS fallback (no screening attributes: screened samples were
+    given ``R`` and weight 1, so the image statistics include
+    reference samples; see :mod:`OmegaQMC.grd_store`).
 
     Parameters
     ----------
@@ -685,43 +691,75 @@ def select_cs_states(h5file, states, block_nums, ess_min=CS_ESS_MIN):
         weights), ``ess`` (ESS/N), ``mean_w`` and ``max_frac``
         (``max w / sum w``); the ESS and ratios are ``nan`` when the
         weights sum to zero, and such a state is dropped whenever
-        dropping is enabled.
+        dropping is enabled.  Also ``n_screened`` (samples of weight
+        0; ``None`` when the file does not record it), ``screened``
+        (their fraction, or ``nan``), ``zero_blocks`` (analysed
+        blocks whose weights sum to zero), ``n_blocks`` and
+        ``screen`` (:func:`OmegaQMC.grd_store.pgcs_screen_info` of the
+        file).
     """
     if isinstance(h5file, (str, os.PathLike)):
         with h5py.File(h5file, 'r') as f:
             return select_cs_states(f, states, block_nums, ess_min)
-    from .grd_store import GroupedReader, grd_storage_of
+    from .grd_store import (GroupedReader, grd_storage_of,
+                            pgcs_screen_info)
     block_nums = list(block_nums)
     drop = ess_min is not None and ess_min > 0
     kept, stats = [], {}
     sec = [label for label in states if label is not None]
-    acc = {label: [0, 0.0, 0.0, 0.0] for label in sec}
+    # n, sum w, sum w^2, max w, n_screened (None: unknown), zero blocks
+    acc = {label: [0, 0.0, 0.0, 0.0, 0, 0] for label in sec}
+    screen = pgcs_screen_info(h5file)
+
+    def fold(a, n, sw, sw2, wmax, nscr):
+        a[0] += n
+        a[1] += sw
+        a[2] += sw2
+        a[3] = max(a[3], wmax)
+        a[4] = None if (a[4] is None or nscr is None) else a[4] + nscr
+        a[5] += int(not sw > 0.0)
+
     if grd_storage_of(h5file) == 'grouped':
         rd = GroupedReader(h5file)
         for b in block_nums:
             for label in sec:
                 g = rd.scalars(b, label)
-                a = acc[label]
-                a[0] += int(g['n'].sum())
-                a[1] += float(g['sum_w'].sum())
-                a[2] += float(g['sum_w2'].sum())
-                a[3] = max(a[3], float(g['max_w'].max()))
+                ns = g['n_screened']
+                fold(acc[label], int(g['n'].sum()),
+                     float(g['sum_w'].sum()), float(g['sum_w2'].sum()),
+                     float(g['max_w'].max()),
+                     None if ns is None or (ns < 0).any()
+                     else int(ns.sum()))
     else:
         for label in sec:
             grp = h5file['fragment_weights'][label]
-            a = acc[label]
             for b in block_nums:
                 w = np.asarray(grp[f'{b}'][()],
                                dtype=np.float64).ravel()
-                a[0] += w.size
-                a[1] += float(w.sum())
-                a[2] += float(np.square(w).sum())
-                a[3] = max(a[3], float(w.max()))
+                fold(acc[label], w.size, float(w.sum()),
+                     float(np.square(w).sum()), float(w.max()),
+                     int((w == 0.0).sum()))
+    if sec and screen is None:
+        warnings.warn(
+            "this gradient file was written with the earlier PGCS"
+            " fallback (no pgcs_screen_rule attribute): image samples"
+            " with psi^2(TR)/psi^2(R) <= 1e-4 were replaced by R with"
+            " weight 1, so the image estimates, ESS/N and mean w"
+            " include reference samples",
+            stacklevel=3)
+    elif (sec and block_nums
+          and screen['first_block'] > min(block_nums)):
+        warnings.warn(
+            "this gradient file was restarted with the zero-weight PGCS"
+            f" screen at block {screen['first_block']}; the analysed"
+            " blocks before it used the earlier fallback (weight 1 at"
+            " R), so their image samples include reference samples",
+            stacklevel=3)
     for label in states:
         if label is None:
             kept.append(label)
             continue
-        n, sw, sw2, wmax = acc[label]
+        n, sw, sw2, wmax, nscr, nzero = acc[label]
         if n > 0 and sw > 0.0:
             ess = sw * sw / (n * sw2)
             mean_w, max_frac = sw / n, wmax / sw
@@ -729,7 +767,21 @@ def select_cs_states(h5file, states, block_nums, ess_min=CS_ESS_MIN):
             ess = mean_w = max_frac = float('nan')
         stats[label] = {
             'n': n, 'ess': ess, 'mean_w': mean_w, 'max_frac': max_frac,
+            'n_screened': nscr,
+            'screened': (nscr / n if nscr is not None and n > 0
+                         else float('nan')),
+            'zero_blocks': nzero, 'n_blocks': len(block_nums),
+            'screen': screen,
         }
+        if nzero:
+            warnings.warn(
+                f"PGCS state {label}: its weights sum to zero in"
+                f" {nzero} of {len(block_nums)} analysed blocks (all"
+                " samples screened), whose block ratios are undefined;"
+                " dropped from the BLUE combination.",
+                stacklevel=3,
+            )
+            continue
         dropped = drop and not ess >= ess_min
         if not dropped:
             kept.append(label)
@@ -757,18 +809,41 @@ def cs_selection_lines(states, kept, stats, ess_min=CS_ESS_MIN):
     states (comma-separated labels joined by ``", "``).
     """
     lines = ["PGCS state selection (Kish ESS/N of fragment_weights):"]
-    for label in states:
-        if label is None:
-            continue
+    sec = [label for label in states if label is not None]
+    screen = stats[sec[0]].get('screen', None) if sec else None
+    if sec and screen is None:
+        lines.append(
+            "  screening: earlier fallback (file without"
+            " pgcs_screen_rule): samples with psi^2(TR)/psi^2(R) <= 1e-4"
+            " were given R and weight 1, so the image statistics"
+            " below include reference samples")
+    elif sec:
+        lines.append(
+            "  screening: weight 0 where psi^2(TR)/psi^2(R) <="
+            f" {screen['threshold']:g} (rule {screen['rule']},"
+            f" from block {screen['first_block']})")
+    zero = []
+    for label in sec:
         s = stats[label]
         tag = "kept" if label in kept else "dropped"
+        if s.get('zero_blocks', 0):
+            zero.append(label)
+            tag += (f" (sum w = 0 in {s['zero_blocks']} of"
+                    f" {s['n_blocks']} blocks)")
+        scr = s.get('screened', float('nan'))
+        scr_txt = (f", screened {100.0 * scr:.4g}%" if scr == scr
+                   else ", screened n/a")
         lines.append(
             f"  {label:<24s} ESS/N = {s['ess']:.4g}"
             f"  (mean w = {s['mean_w']:.6g},"
-            f" max w / sum w = {s['max_frac']:.3e}, N = {s['n']})"
-            f"  {tag}"
+            f" max w / sum w = {s['max_frac']:.3e}, N = {s['n']}"
+            f"{scr_txt})  {tag}"
         )
-    dropped = [s for s in states if s not in kept]
+    dropped = [s for s in states if s not in kept and s not in zero]
+    if zero:
+        lines.append(
+            "BLUE: dropped states " + ", ".join(zero)
+            + " (sum w = 0 in some blocks)")
     if ess_min is None or ess_min <= 0:
         lines.append("BLUE: state dropping disabled (ess_min = "
                      f"{ess_min})")

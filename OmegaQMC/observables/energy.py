@@ -612,17 +612,28 @@ correlated-sample-averaged VMC energy.
                     [label][f'{block_cnt}'],
                     dtype=np.float64,
                 )
+                # nan when every sample of the block is screened
+                sw = float(w.sum())
                 E_b_per_state[label].append(
-                    float((w * c_E).sum() / w.sum())
+                    float((w * c_E).sum()) / sw if sw > 0.0
+                    else float('nan')
                 )
 
         # Per-state errors from kappa: the diagonal of the
         # BLUE covariance, whose correlations come from bins
         # of bin_size blocks, so the per-state and combined
         # errors agree.
+        # A state with an undefined (nan) block, where its weights
+        # sum to zero, is not analysed; select_cs_states has
+        # dropped it from the BLUE.
+        finite = {
+            state: bool(np.all(np.isfinite(E_b_per_state[state])))
+            for state in states
+        }
         kappa_per_state = {
-            state: float(block_kappas(
+            state: (float(block_kappas(
                 E_b_per_state[state], nan_to=None)[0])
+                if finite[state] else float('nan'))
             for state in states
         }
         bin_size = blue_common_bin_size(
@@ -640,6 +651,14 @@ correlated-sample-averaged VMC energy.
         all_state_results = {}
         for state in states:
             E_blocks = np.asarray(E_b_per_state[state])
+            if not finite[state]:
+                nbad = int((~np.isfinite(E_blocks)).sum())
+                all_state_results[state] = (
+                    float('nan'), float('nan'), 0.0)
+                print(f"E[{state}] = not analysed: sum w = 0 in"
+                      f" {nbad} of {len(E_blocks)} blocks (all"
+                      " samples screened)", file=fout)
+                continue
             xbar = float(E_blocks.mean())
             serr = float(fft_block_error(
                 E_blocks, kappa=kappa_per_state[state],

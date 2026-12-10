@@ -52,8 +52,9 @@ from .symm.point_groups import (auto_symmetrize_molecule,
 from .constants import MIN_DIST_THRESHOLD
 from .grd_store import (DEFAULT_GRD_NUM_GROUPS, check_grd_storage,
                         resolve_restart_inradius_scale,
+                        resolve_restart_screen,
                         resolve_restart_storage, set_grd_storage_attrs,
-                        set_inradius_attrs)
+                        set_inradius_attrs, set_pgcs_screen_attrs)
 
 # VMC hyperparameters
 TARGET_ACCEPTANCE_RATE = 0.4
@@ -1524,6 +1525,9 @@ class _VMCDriverGTO:
         if compute_gradients and mode_restart:
             grd_storage, grd_num_groups = resolve_restart_storage(
                 ofname_grd, grd_storage, grd_num_groups)
+            # a file from before the zero-weight screen: record where
+            # the screened blocks start (warns)
+            resolve_restart_screen(ofname_grd, block_cnt_start)
         # In-spheres of the PGCS map; a restart keeps the file's.
         inradius_scale = self.inradius_scale
         frag_inradii = self.frag_inradii
@@ -1557,6 +1561,7 @@ class _VMCDriverGTO:
                 set_grd_storage_attrs(f, grd_storage, grd_num_groups)
                 set_inradius_attrs(f, inradius_scale, self.frag_ids,
                                    frag_inradii)
+                set_pgcs_screen_attrs(f)
                 f.create_dataset('grd_nn', data=grd_nn)
                 g = f.create_group("system")
                 asym = [mf.mol.atom_symbol(i) for i in range(num_nuc)]
@@ -1645,7 +1650,10 @@ class _VMCDriverGTO:
                     grd_num_groups=grd_num_groups,
                 )
                 if combo_E:
-                    all_E = [float(E_mean)] + list(combo_E.values())
+                    # a state with no weight in the block (all its
+                    # samples screened) has a nan block energy
+                    all_E = [float(E_mean)] + [
+                        x for x in combo_E.values() if np.isfinite(x)]
                     E_cs_b.append(sum(all_E) / len(all_E))
 
             # if std_E_s < tolerance_enr_std_per_elec * nelec:

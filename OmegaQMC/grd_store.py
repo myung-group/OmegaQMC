@@ -2,18 +2,21 @@
 
 Two layouts are written, recorded in the file attributes
 ``grd_storage`` and ``grd_format_version`` (a file without them is
-``'samples'``, format 1):
+``'samples'``, format 1).  Formats 2 (samples) and 3 (grouped) mark
+files written with the zero-weight PGCS screen (see *PGCS screening*
+below); formats 1 and 2 are the same layouts from before it.
 
-``'samples'`` (format 1)
+``'samples'`` (formats 1, 2)
     Every sample's force terms: ``grd_ee_en/<blk>``, ``grd_ke/<blk>``
     and ``grd_logpsi/<blk>`` of shape ``(num_steps * num_walkers,
     natom, 3)`` (step-major), ``local_energies/<blk>`` of shape
     ``(num_steps, num_walkers)``, and for each secondary PGCS state
     ``<label>`` the same under ``grd_*/<label>/<blk>``,
     ``local_energies/<label>/<blk>`` and the weights
-    ``fragment_weights/<label>/<blk>``.
+    ``fragment_weights/<label>/<blk>``.  Screened samples are those
+    with weight 0.
 
-``'grouped'`` (format 2)
+``'grouped'`` (formats 2, 3)
     Per block, walker group and state, float64 sums over the group's
     samples, in the HDF5 group ``grouped``.  The walkers of a block
     are split into ``num_groups`` contiguous groups (sizes differ by
@@ -34,13 +37,26 @@ Two layouts are written, recorded in the file attributes
     * ``sum_w_grd_ee_en``, ``sum_w_grd_ke``, ``sum_w_grd_logpsi``,
       ``sum_w_e_grd_logpsi`` (``sum w (E_L - c) grd_logpsi``):
       (B, S, G, natom, 3) float64.
+    * ``n_screened``: (B, S, G) int64, samples with weight 0 (format
+      3; 0 for the reference, -1 for rows written before it existed).
 
     The state axis follows the attribute ``state_labels`` (``''`` is
     the reference, whose weights are 1).  For a secondary state ``w``
     is the PGCS weight ``psi^2(T R) / psi^2(R)`` and ``E_L``, ``grd_*``
     are taken at ``T R``, as in the samples layout.
 
-Per block the grouped layout takes ``8 (4 + G (1 + S (6 + 12
+PGCS screening (formats 2 and 3, attributes ``pgcs_screen_rule``,
+``pgcs_screen_threshold`` and ``pgcs_screen_first_block``): a
+secondary-state sample whose ``psi^2(T R) / psi^2(R)`` is not above
+the threshold (1e-4), or not finite, gets weight 0, and its terms are
+evaluated at ``R`` so that nothing non-finite enters a sum.  This
+drops at most a fraction 1e-4 of the probability mass.  Files
+without these attributes were written with the earlier fallback,
+which gave such samples ``R`` and weight 1, so that their image
+results include reference samples; a file restarted with the screen
+records the first block written with it.
+
+Per block the grouped layout takes ``8 (4 + G (1 + S (7 + 12
 natom)))`` bytes (S states including the reference, G groups), against
 ``8 S N (1 + 9 natom) + 8 (S - 1) N`` for the samples layout with
 ``N = num_steps * num_walkers`` samples.  The parameter-response data
@@ -54,7 +70,7 @@ import h5py
 import numpy as np
 
 GRD_STORAGES = ('grouped', 'samples')
-GRD_FORMAT_VERSION = {'samples': 1, 'grouped': 2}
+GRD_FORMAT_VERSION = {'samples': 2, 'grouped': 3}
 DEFAULT_GRD_NUM_GROUPS = 100
 GROUPED = 'grouped'
 REF_LABEL = ''
@@ -63,6 +79,14 @@ GROUP_SCALARS = ('sum_w', 'sum_w2', 'max_w', 'sum_we', 'sum_we2',
                  'max_abs_de')
 GROUP_VECTORS = ('sum_w_grd_ee_en', 'sum_w_grd_ke', 'sum_w_grd_logpsi',
                  'sum_w_e_grd_logpsi')
+GROUP_COUNTS = ('n_screened',)
+
+# PGCS screen of the secondary-state samples (see the module docstring)
+PGCS_SCREEN_THRESHOLD = 1e-4
+PGCS_SCREEN_RULE = 'zero_weight'
+PGCS_SCREEN_RULE_TEXT = (
+    "w = 0 where psi^2(TR)/psi^2(R) <= threshold or is not finite;"
+    " terms evaluated at R")
 
 
 def check_grd_storage(storage, num_groups):
@@ -149,6 +173,62 @@ def resolve_restart_inradius_scale(path, inradius_scale):
     return have
 
 
+def set_pgcs_screen_attrs(f, first_block=1):
+    """Record the zero-weight PGCS screen in the attributes of *f*.
+
+    *first_block* is the first block written with it (1 for a new
+    file; the first block of the restart for an older file).
+    """
+    f.attrs['pgcs_screen_rule'] = PGCS_SCREEN_RULE
+    f.attrs['pgcs_screen_rule_text'] = PGCS_SCREEN_RULE_TEXT
+    f.attrs['pgcs_screen_threshold'] = float(PGCS_SCREEN_THRESHOLD)
+    f.attrs['pgcs_screen_first_block'] = int(first_block)
+
+
+def pgcs_screen_info(f):
+    """The PGCS screen an open gradient file was written with.
+
+    Returns ``None`` for a file without the screening attributes
+    (written with the earlier fallback: screened samples were given
+    ``R`` and weight 1), else a dict with ``rule``, ``threshold`` and
+    ``first_block``.
+    """
+    if 'pgcs_screen_rule' not in f.attrs:
+        return None
+    rule = f.attrs['pgcs_screen_rule']
+    return {
+        'rule': rule.decode() if isinstance(rule, bytes) else str(rule),
+        'threshold': float(f.attrs.get('pgcs_screen_threshold',
+                                       float('nan'))),
+        'first_block': int(f.attrs.get('pgcs_screen_first_block', 1)),
+    }
+
+
+def resolve_restart_screen(path, first_block):
+    """Record the screen on a restart of a file written before it.
+
+    A file without the screening attributes holds blocks written with
+    the earlier fallback (weight 1 at ``R``); the restart appends
+    blocks with the zero-weight screen, so it warns and records
+    *first_block* as the first block written with it.  Never raises.
+    """
+    try:
+        with h5py.File(path, 'a') as f:
+            if pgcs_screen_info(f) is not None:
+                return
+            set_pgcs_screen_attrs(f, first_block)
+    except (OSError, KeyError) as e:
+        warnings.warn(f"could not record the PGCS screen in {path}:"
+                      f" {e}", stacklevel=3)
+        return
+    warnings.warn(
+        f"{path} was written with the earlier PGCS fallback (weight 1"
+        " at R for psi^2(TR)/psi^2(R) <= 1e-4); blocks from"
+        f" {first_block} on use weight 0, so the file mixes the two."
+        " Image results over the earlier blocks include reference"
+        " samples", stacklevel=3)
+
+
 def walker_group_sizes(num_walkers, num_groups):
     """Walkers per group: contiguous, sizes differ by at most one."""
     q, r = divmod(int(num_walkers), int(num_groups))
@@ -186,8 +266,9 @@ def reduce_state(ee_en, ke, logpsi, e_loc, w, e_ref, shift,
     Returns
     -------
     dict
-        ``'n'`` (G,) and every key of :data:`GROUP_SCALARS` (G,) and
-        :data:`GROUP_VECTORS` (G, natom, 3).
+        ``'n'`` (G,) and every key of :data:`GROUP_SCALARS` (G,),
+        :data:`GROUP_COUNTS` (G,) and :data:`GROUP_VECTORS` (G,
+        natom, 3).  ``n_screened`` counts the samples of weight 0.
     """
     S, W, G = int(num_steps), int(num_walkers), int(num_groups)
     f64 = np.float64
@@ -222,6 +303,8 @@ def reduce_state(ee_en, ke, logpsi, e_loc, w, e_ref, shift,
         'sum_w_grd_ke': gsum(wt[..., None, None] * sw_(ke, vt)),
         'sum_w_grd_logpsi': gsum(wt[..., None, None] * lp),
         'sum_w_e_grd_logpsi': gsum(we[..., None, None] * lp),
+        'n_screened': np.rint(gsum((wt == 0.0).astype(f64))).astype(
+            np.int64),
     }
     return out
 
@@ -258,9 +341,20 @@ def write_grouped_block(f, block_cnt, labels, state_sums, shift,
         mk('n', (G,), np.int64)
         for name in GROUP_SCALARS:
             mk(name, (S, G), np.float64)
+        for name in GROUP_COUNTS:
+            mk(name, (S, G), np.int64)
         for name in GROUP_VECTORS:
             mk(name, (S, G, natom, 3), np.float64)
     g = f[GROUPED]
+    for name in GROUP_COUNTS:
+        if name not in g:
+            # a format-2 file being extended: earlier rows unknown
+            b0 = g['block_index'].shape[0]
+            g.create_dataset(name, data=np.full((b0, S, G), -1,
+                                                dtype=np.int64),
+                             maxshape=(None, S, G), chunks=(1, S, G))
+            f.attrs['grd_format_version'] = GRD_FORMAT_VERSION[
+                'grouped']
     have = _labels(g)
     if have != all_labels:
         raise ValueError(f"{f.filename}: grouped states {have} differ"
@@ -278,7 +372,7 @@ def write_grouped_block(f, block_cnt, labels, state_sums, shift,
     g['num_walkers'][r] = int(num_walkers)
     g['shift'][r] = float(shift)
     g['n'][r] = state_sums[None]['n']
-    for name in GROUP_SCALARS + GROUP_VECTORS:
+    for name in GROUP_SCALARS + GROUP_COUNTS + GROUP_VECTORS:
         g[name][r] = np.stack(
             [state_sums[None if lab == REF_LABEL else lab][name]
              for lab in all_labels])
@@ -344,14 +438,23 @@ class GroupedReader:
             row = {name: np.asarray(self.g[name][r], dtype=np.float64)
                    for name in GROUP_SCALARS}
             row['n'] = np.asarray(self.g['n'][r], dtype=np.int64)
+            for name in GROUP_COUNTS:
+                row[name] = (np.asarray(self.g[name][r], dtype=np.int64)
+                             if name in self.g else None)
             self._row = (r, row)
         return self._row[1]
 
     def scalars(self, block, label):
-        """Dict of the (G,) scalar sums, ``'n'`` and ``'shift'``."""
+        """Dict of the (G,) scalar sums, ``'n'`` and ``'shift'``.
+
+        ``'n_screened'`` is the (G,) count of weight-0 samples, with
+        -1 where unknown, or ``None`` for a format-2 file.
+        """
         r, k = self.row_of[int(block)], self.index[label]
         row = self._scalar_row(r)
         out = {name: row[name][k] for name in GROUP_SCALARS}
+        for name in GROUP_COUNTS:
+            out[name] = None if row[name] is None else row[name][k]
         out['n'] = row['n']
         out['shift'] = float(self.shift[r])
         return out
@@ -369,9 +472,15 @@ class GroupedReader:
         return s['shift'] * n + float(s['sum_we'].sum()), n
 
     def state_energy(self, block, label):
-        """``sum w E_L / sum w`` of a state over the block."""
+        """``sum w E_L / sum w`` of a state over the block.
+
+        ``nan`` when the block's weights sum to zero.
+        """
         s = self.scalars(block, label)
-        return s['shift'] + float(s['sum_we'].sum() / s['sum_w'].sum())
+        sw = float(s['sum_w'].sum())
+        if not sw > 0.0:
+            return float('nan')
+        return s['shift'] + float(s['sum_we'].sum()) / sw
 
 
 def file_block_nums(f):
@@ -389,6 +498,123 @@ def file_combo_labels(f):
         return []
     return sorted(k for k in f['fragment_weights']
                   if isinstance(f['fragment_weights'][k], h5py.Group))
+
+
+# Relative tolerance of old_fallback_stats: the fallback's terms at R,
+# re-evaluated in the image batch, match the reference evaluation to
+# ~1e-12 (not bit for bit on a GPU); genuine images differ by > 1e-3.
+FALLBACK_RTOL = 1e-9
+
+
+def old_fallback_stats(f, label, block_nums, rtol=FALLBACK_RTOL):
+    """Flag the earlier PGCS fallback's samples in a samples-layout file.
+
+    Before the zero-weight screen, an image sample with
+    ``psi^2(TR)/psi^2(R) <= 1e-4`` was replaced by ``R`` with weight 1:
+    its stored weight is exactly 1.0 and its force terms are those of
+    the reference sample, re-evaluated.  A sample is flagged when
+    ``fragment_weights`` is 1.0 and ``grd_ee_en`` and ``grd_logpsi``
+    of the state equal the reference's within *rtol*, relative to the
+    largest component of the sample's reference row.  The
+    re-evaluation is not bitwise reproducible on a GPU: in an
+    RHF/6-31G (H2O)2 file the fallback samples agree to <= 2e-13,
+    while genuine images differ by >= 5e-3.  (A genuine image of an
+    exact symmetry moves the electrons, so its force terms differ;
+    the local energies are not compared, since the stored reference
+    E_L comes from another kernel.)  The count of ``w == 1.0`` alone
+    is reported too.
+
+    The count is an upper bound: an image that moves no electron
+    (none within the fragment's in-radius) has ``T R = R`` and weight
+    1 exactly, and is flagged too although its stored data are
+    correct.  That does not happen for a fragment with a heavy atom
+    near its centroid, whose core electrons are always inside; for
+    an (H2)2 with 2-bohr spheres it hit 2% of the samples.
+
+    Returns a dict with ``n``, ``n_flagged``, ``n_w1`` (samples with
+    ``w == 1.0``), ``rtol``, ``mean_w`` and ``ess``
+    as stored, and ``mean_w_corrected``, ``ess_corrected`` and
+    ``zero_blocks_corrected`` with the flagged weights set to 0, as
+    the zero-weight screen would have stored them (up to the
+    screened samples' force terms, which no longer matter).
+    Raises ``ValueError`` for a grouped file, whose sums cannot be
+    taken apart.
+    """
+    if grd_storage_of(f) != 'samples':
+        raise ValueError("the earlier fallback can only be flagged in"
+                         " the samples layout")
+    n = nflag = nw1 = nzero = 0
+    sw = sw2 = cw = cw2 = 0.0
+    for b in block_nums:
+        bcs = f'{b}'
+        w = np.asarray(f['fragment_weights'][label][bcs][()],
+                       dtype=np.float64).ravel()
+        same = w == 1.0
+        nw1 += int(same.sum())
+        for k in ('grd_ee_en', 'grd_logpsi'):
+            x = np.asarray(f[k][label][bcs][()]).reshape(len(w), -1)
+            x0 = np.asarray(f[k][bcs][()]).reshape(len(w), -1)
+            scale = np.abs(x0).max(axis=1)
+            same &= (np.abs(x - x0).max(axis=1)
+                     <= rtol * np.maximum(scale, np.finfo(float).tiny))
+        wc = np.where(same, 0.0, w)
+        n += w.size
+        nflag += int(same.sum())
+        sw += float(w.sum())
+        sw2 += float((w * w).sum())
+        cw += float(wc.sum())
+        cw2 += float((wc * wc).sum())
+        nzero += int(not wc.sum() > 0.0)
+
+    def ess(a, a2):
+        return a * a / (n * a2) if n and a2 > 0.0 else float('nan')
+
+    return {
+        'n': n, 'n_flagged': nflag, 'n_w1': nw1, 'rtol': float(rtol),
+        'mean_w': sw / n if n else float('nan'), 'ess': ess(sw, sw2),
+        'mean_w_corrected': cw / n if n else float('nan'),
+        'ess_corrected': ess(cw, cw2), 'zero_blocks_corrected': nzero,
+    }
+
+
+def old_fallback_lines(f, labels, block_nums):
+    """Log lines of :func:`old_fallback_stats` for every state.
+
+    Only the blocks written before the zero-weight screen are checked
+    (all of them for a file without the screening attributes).  A
+    diagnostic: warns, never raises.
+    """
+    try:
+        screen = pgcs_screen_info(f)
+        blocks = [b for b in block_nums
+                  if screen is None or b < screen['first_block']]
+        head = ("Earlier-fallback check (flagged: w = 1.0 and"
+                " grd_ee_en, grd_logpsi equal to the reference's within"
+                f" rel {FALLBACK_RTOL:g}; an upper bound, see"
+                " old_fallback_stats):")
+        if not blocks:
+            return [head + " none of the analysed blocks was written"
+                    " with the earlier fallback"]
+        if grd_storage_of(f) != 'samples':
+            return [head + " not possible for the grouped layout (its"
+                    " sums cannot be taken apart)"]
+        lines = [head + f" over {len(blocks)} blocks"]
+        for label in labels:
+            st = old_fallback_stats(f, label, blocks)
+            lines.append(
+                f"  {label:<24s} flagged {st['n_flagged']} of"
+                f" {st['n']} ({100.0 * st['n_flagged'] / st['n']:.4g}%;"
+                f" w = 1.0 alone {st['n_w1']});"
+                f" ESS/N {st['ess']:.4g} -> {st['ess_corrected']:.4g},"
+                f" mean w {st['mean_w']:.6g} ->"
+                f" {st['mean_w_corrected']:.6g} with them at w = 0"
+                + (f"; sum w = 0 in {st['zero_blocks_corrected']}"
+                   " blocks" if st['zero_blocks_corrected'] else ""))
+        return lines
+    except Exception as e:           # diagnostic only
+        warnings.warn(f"earlier-fallback check failed: {e}",
+                      stacklevel=2)
+        return []
 
 
 # ----------------------------------------------------------- converter
