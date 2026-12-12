@@ -72,7 +72,13 @@ GEOMETRIES = {
             ['H', (-math.sin(_h2o_half), 0.0, -math.cos(_h2o_half))]],
     'HF':  [['F', (0.0, 0.0, 0.0)],
             ['H', (0.0, 0.0, 0.917)]],
-    'NH3': c3v('N', 1.0124, 106.67),
+    # NH3 uses the rounded coordinates of run_qed_ipea_benchmark.py (and the
+    # Delta-QED-CCSD/DMRG anchors), ~2e-4 A from c3v('N', 1.0124, 106.67),
+    # so that E_gap reproduces IP - EA of Tables S1/S2 exactly.
+    'NH3': [['N', (0.0, 0.0, 0.0)],
+            ['H', (0.93786, 0.0, -0.38129)],
+            ['H', (-0.5 * 0.93786, 0.8660254 * 0.93786, -0.38129)],
+            ['H', (-0.5 * 0.93786, -0.8660254 * 0.93786, -0.38129)]],
     'CH4': [['C', (0.0, 0.0, 0.0)],
             ['H', (_ch4_t, _ch4_t, _ch4_t)],
             ['H', (_ch4_t, -_ch4_t, -_ch4_t)],

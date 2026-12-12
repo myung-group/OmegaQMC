@@ -46,7 +46,7 @@ Track B (neutral excitations, exxdiv=None throughout): lambda=0
 Track C (exact equivalence, exxdiv=None): the sharp correctness test
   of the sign-split BSE contractions. A Gamma-only 2x2 supercell of
   the dimension=2 cell and the 2x2 k-mesh on the dimension=2
-  primitive cell describe the same Born-von-Karman system, so E_HF,
+  primitive cell describe the same Born-von Karman system, so E_HF,
   the HF and G0W0 quasiparticle multisets must agree to numerical
   precision, and every k-space polaritonic BSE@HF root must appear in
   the supercell spectrum (the supercell also carries the
@@ -63,6 +63,7 @@ Run:  python validate_qed_bse_kpts_2d.py
 """
 
 import json
+import os
 import math
 
 import numpy as np
@@ -105,9 +106,10 @@ def build_hbn_cell(dimension, vacuum, basis=BASIS, verbose=0):
 
 
 def lp_up(bse):
-    idx = np.argsort(bse['photon_weight'])[::-1][:2]
+    coord = bse.get('photon_coordinate_strength', bse['photon_weight'])
+    idx = np.argsort(coord)[::-1][:2]
     lo, hi = sorted(float(bse['Omega'][i]) for i in idx)
-    return lo, hi, [float(bse['photon_weight'][i]) for i in idx]
+    return lo, hi, [float(coord[i]) for i in idx]
 
 
 def run_electronic(dimension, vacuum, exxdiv, tag='', nsc=None, mesh=None,
@@ -254,7 +256,7 @@ def run_track_c():
         print(f'  [{kind}] max_k min_sc |dOmega|   = {dev_sub:.3e} Ha')
         print(f'  [{kind}] LP: sc {lo_s * EV:8.4f} / k {lo_k * EV:8.4f} eV, '
               f'UP: sc {hi_s * EV:8.4f} / k {hi_k * EV:8.4f} eV')
-        print(f'  [{kind}] photon weights: sc {pw_s[0]:.4f}/{pw_s[1]:.4f}, '
+        print(f'  [{kind}] photon-coordinate strengths: sc {pw_s[0]:.4f}/{pw_s[1]:.4f}, '
               f'k {pw_k[0]:.4f}/{pw_k[1]:.4f}')
         devs[kind] = {'subset_Ha': dev_sub,
                       'LP_eV': abs(lo_s - lo_k) * EV,
@@ -324,9 +326,11 @@ def main():
                      'dim2_height_devs_eV': devs_c_B,
                      'omega_cav_eV': w_cav * EV}
 
-    with open('qed_bse_kpts_2d_validation.json', 'w') as fh:
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'qed_bse_kpts_2d_validation.json')
+    with open(out_path, 'w') as fh:
         json.dump(out, fh, indent=2)
-    print('\nresults saved to qed_bse_kpts_2d_validation.json')
+    print(f'\nresults saved to {out_path}')
 
 
 if __name__ == '__main__':

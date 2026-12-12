@@ -331,7 +331,12 @@ def run_qed_bse(qedhf, gw_mode='evGW', tda=True, n_print=10,
     nvir = nso - nocc
     nov = nvir * nocc
 
-    E_gap = float(eps_QP[nocc] - eps_QP[nocc - 1])
+    # Frontier gap by energy, not by index: evGW updates each orbital
+    # independently, so when the cavity splits a degenerate manifold (the
+    # t2 frontier of CH4, say) eps_QP need not stay sorted and
+    # eps_QP[nocc] - eps_QP[nocc-1] can pick the wrong member of the
+    # multiplet, moving delta_lambda E_gap by a few meV.
+    E_gap = float(np.min(eps_QP[nocc:]) - np.max(eps_QP[:nocc]))
 
     # 3) Build A^BSE (static TDA A block).
     A_BSE = _assemble_A_static(static, Omega_RPA, M_full, eps_QP)

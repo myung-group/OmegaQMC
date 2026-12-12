@@ -170,7 +170,7 @@ def main():
 
     fig, axes = plt.subplots(1, 2, figsize=(9.6, 3.8), sharey=False)
     panels = (('a', 'QED-RPA (singlet)', rpa_spectrum, OMEGA_RPA),
-              ('b', 'polaritonic QED-BSE@evGW (singlet)',
+              ('b', 'polaritonic QED-BSE@QED-evGW (singlet)',
                bse_pol_spectrum, OMEGA_BSE))
     for ax, (tag, title, solver, om_cav) in zip(axes, panels):
         pdat = {}

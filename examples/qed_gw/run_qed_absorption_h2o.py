@@ -21,7 +21,7 @@ energies Omega_m and electronic oscillator strengths
 The BSE panel's cavity frequency is retuned (at lambda = 0, where
 the photon is decoupled and tuning is self-consistency-free) to the bright
 BSE singlet nearest the RPA resonance -- the BSE analogue of the 11.31 eV
-RPA root, which lands at omega_cav = 10.74 eV. Each curve is normalised to
+RPA root (full, non-TDA BSE), at omega_cav = 10.65 eV. Each curve is normalised to
 its tallest peak and offset vertically. Writes fig_absorption_h2o.pdf into
 OmegaQMC/paper/.
 """
@@ -119,7 +119,7 @@ def rpa_spectrum(lam, grid_ev):
 def _tune_bse_cavity():
     qedhf0 = run_qed_hf(mol, OMEGA_RPA, (0.0, 0.0, 0.0), verbose=False,
                         tol=1e-12)
-    bse0 = run_qed_bse(qedhf0, gw_mode='evGW', tda=True,
+    bse0 = run_qed_bse(qedhf0, gw_mode='evGW', tda=False,
                        include_photon=True, verbose=False)
     bright = (bse0['f_osc'] > 0.05) & (bse0['spin'] == 'S')
     cand = bse0['Omega_BSE'][bright]
@@ -208,7 +208,7 @@ def _lambda_label_x(grid, curves, offset, xlim, ocav_ev):
 # ----------------------------------------------------------------------
 PANELS = (
     ('(a) QED-RPA', 'photon explicit', OMEGA_RPA, rpa_spectrum),
-    (r'(b) polaritonic QED-BSE@ev$GW$', 'photon explicit', OMEGA_BSE,
+    (r'(b) polaritonic QED-BSE@QED-ev$GW$', 'photon explicit', OMEGA_BSE,
      bse_pol_evgw_spectrum),
 )
 

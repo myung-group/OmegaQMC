@@ -12,12 +12,12 @@ blocks), so the checks are:
   * HF and evGW quasiparticle energies agree as multisets
     (dense sum-over-poles supercell evGW vs aux-CD k-point evGW)
   * every k-space polaritonic BSE root (TDA and full) appears in the
-    supercell spectrum; LP/UP energies and photon weights agree
+    supercell spectrum; LP/UP energies and photon-coordinate strengths agree
 
 Part 1 uses the BARE velocity route on both sides: bare momentum
 matrix elements conserve the primitive crystal momentum exactly in
 either representation, so the check isolates the BSE/GW machinery at
-the 1e-7 level. The exact-within-basis velocity route is
+the 1e-7 level. The full-Fock finite-basis velocity route is
 representation-covariant only up to basis-incompleteness residuals
 (spurious momentum-forbidden couplings appear in the supercell
 representation), so its supercell<->mesh deviation is a separate,
@@ -54,9 +54,10 @@ LAM = 0.05
 
 
 def lp_up(bse):
-    idx = np.argsort(bse['photon_weight'])[::-1][:2]
+    coord = bse.get('photon_coordinate_strength', bse['photon_weight'])
+    idx = np.argsort(coord)[::-1][:2]
     lo, hi = sorted(float(bse['Omega'][i]) for i in idx)
-    return lo, hi, [float(bse['photon_weight'][i]) for i in idx]
+    return lo, hi, [float(coord[i]) for i in idx]
 
 
 def subset_dev(sub, full):
@@ -134,7 +135,7 @@ def run_demo_33():
     bse = run_qed_bse_kpts(kq, w_cav, (LAM, 0.0, 0.0), eps_QP=eps_QP)
     lo, hi, pw = lp_up(bse)
     print(f'  LP = {lo * EV:.3f} eV, UP = {hi * EV:.3f} eV, '
-          f'Rabi = {(hi - lo) * EV:.3f} eV, photon weights = '
+          f'Rabi = {(hi - lo) * EV:.3f} eV, photon-coordinate strengths = '
           f'{pw[0]:.3f}/{pw[1]:.3f}')
     return {
         'omega_cav_eV': w_cav * EV,
@@ -170,7 +171,7 @@ def main():
               f'(|d| = {dev_lp:.2e} eV)')
         print(f'  [{kind}] UP: sc {hi_s * EV:8.4f} / k {hi_k * EV:8.4f} eV '
               f'(|d| = {dev_up:.2e} eV)')
-        print(f'  [{kind}] photon weights: sc {pw_s[0]:.4f}/{pw_s[1]:.4f}, '
+        print(f'  [{kind}] photon-coordinate strengths: sc {pw_s[0]:.4f}/{pw_s[1]:.4f}, '
               f'k {pw_k[0]:.4f}/{pw_k[1]:.4f}')
         devs[kind] = {'subset_Ha': dev_sub, 'LP_eV': dev_lp, 'UP_eV': dev_up}
 
@@ -183,9 +184,11 @@ def main():
         'omega_cav_eV': sc['w_cav'] * EV,
         'demo_3x3': demo,
     }
-    with open('qed_bse_kpts_validation.json', 'w') as fh:
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'qed_bse_kpts_validation.json')
+    with open(out_path, 'w') as fh:
         json.dump(out, fh, indent=2)
-    print('\nresults saved to qed_bse_kpts_validation.json')
+    print(f'\nresults saved to {out_path}')
 
 
 if __name__ == '__main__':

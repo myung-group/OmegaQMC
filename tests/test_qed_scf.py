@@ -9,7 +9,7 @@ from OmegaQMC.addons.qed_hf import (  # noqa: E402
     build_eri_df,
     eri_mo_transform,
 )
-from OmegaQMC.addons.qed_uhf import run_qed_uhf  # noqa: E402
+from OmegaQMC.addons.qed_uhf import run_qed_uhf, run_qed_uhf_frozen  # noqa: E402
 from OmegaQMC.addons.qed_ccsd import run_qed_ccsd  # noqa: E402
 from OmegaQMC.addons.qed_rpa import run_qed_rpa  # noqa: E402
 
@@ -225,6 +225,82 @@ def test_polarization_direction_matters():
     e_x = run_qed_uhf(mol, omega, lambda_cav=(0.1, 0.0, 0.0))['E_qed_uhf']
     # O2 lies along z, so the parallel and perpendicular couplings differ.
     assert abs(e_z - e_x) > 1e-6
+
+
+# Frozen-orbital (non-self-consistent) reference: run_qed_uhf_frozen
+# reproduces the self-consistent energy when handed the converged orbitals,
+# satisfies Koopmans' theorem at λ = 0 with the neutral orbitals frozen, and
+# feeds a valid (non-Brillouin) reference to QED-CCSD.
+def test_frozen_reproduces_self_consistent_energy():
+    """Fed its own converged orbitals, the frozen build must return the
+    self-consistent QED-UHF energy and a vanishing f_ov block."""
+    mol = _ch3()
+    omega = 0.5
+    for lam in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.05)):
+        res = run_qed_uhf(mol, omega, lam, tol=1e-12)
+        froz = run_qed_uhf_frozen(mol, omega, lam, res['Ca'], res['Cb'])
+
+        assert froz['E_qed_uhf'] == pytest.approx(res['E_qed_uhf'], abs=1e-10)
+        assert froz['brillouin_norm_a'] < 1e-5
+        assert froz['brillouin_norm_b'] < 1e-5
+
+    # At λ = 0 the cavity-free expectation value of the frozen build is
+    # taken at the plain-UHF density, so it matches pyscf exactly. At
+    # λ > 0 it is evaluated at the *cavity-polarised* density instead and
+    # therefore sits above the variational UHF energy by O(λ²).
+    zero = run_qed_uhf(mol, omega, (0.0, 0.0, 0.0), tol=1e-12)
+    froz0 = run_qed_uhf_frozen(mol, omega, (0.0, 0.0, 0.0),
+                               zero['Ca'], zero['Cb'])
+    assert froz0['E_uhf'] == pytest.approx(zero['E_uhf'], abs=1e-8)
+
+
+def test_frozen_cation_satisfies_koopmans():
+    """With the neutral orbitals frozen, Δ(QED-)HF must reduce to
+    Koopmans' theorem. At λ = 0 this is exact; the residual at λ > 0 is
+    the dipole self-energy's nonlinearity in the density, which is small
+    but nonzero — so the theorem holds only in the λ = 0 limit."""
+    mol = _h2o()
+    omega = 0.5
+    rhf = run_qed_hf(mol, omega, (0.0, 0.0, 0.0), tol=1e-12)
+    C, nocc = rhf['C'], rhf['nocc_spatial']
+    eps_homo = (C.T @ rhf['F'] @ C).diagonal()[nocc - 1]
+
+    mol_cat = gto.M(atom=mol.atom, basis=mol.basis, unit='Angstrom',
+                    charge=1, spin=1, verbose=0)
+    cat = run_qed_uhf_frozen(mol_cat, omega, (0.0, 0.0, 0.0), C, C,
+                             nocc_a=nocc, nocc_b=nocc - 1)
+
+    ip_frozen = cat['E_qed_uhf'] - rhf['E_qed_hf']
+    assert ip_frozen == pytest.approx(-eps_homo, abs=1e-9)
+    # a single hole in a closed-shell determinant is a pure doublet
+    assert cat['s_squared'] == pytest.approx(0.75, abs=1e-9)
+    # the neutral orbitals are not stationary for the cation
+    assert cat['brillouin_norm_b'] > 1e-3
+
+
+def test_frozen_reference_is_valid_for_ccsd():
+    """CCSD is exact for two electrons, so a CCSD run on deliberately
+    non-optimal frozen orbitals must still land on FCI — this exercises
+    the f_ov terms that a non-Brillouin reference switches on."""
+    from pyscf import fci
+
+    mol = gto.M(atom='H 0 0 0; H 0 0 1.4', basis='6-31g', unit='Bohr',
+                verbose=0)
+    mf = scf.RHF(mol)
+    mf.conv_tol = 1e-13
+    mf.kernel()
+    e_fci = fci.FCI(mf).kernel()[0]
+
+    # orbitals optimised for a strongly coupled cavity, then used at λ = 0
+    strong = run_qed_hf(mol, 0.5, (0.0, 0.0, 0.5), tol=1e-12)
+    froz = run_qed_uhf_frozen(mol, 0.5, (0.0, 0.0, 0.0),
+                              strong['C'], strong['C'], 1, 1)
+    assert froz['brillouin_norm_a'] > 1e-3
+
+    cc = run_qed_ccsd(froz, do_t1_01=False, do_t2_11=False, do_t2_21=False,
+                      max_iter=300, verbose=False)
+    assert cc['converged']
+    assert cc['E_qed_ccsd_total'] == pytest.approx(e_fci, abs=1e-8)
 
 
 # ---------------------------------------------------------------------------

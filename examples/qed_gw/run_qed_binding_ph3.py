@@ -58,7 +58,12 @@ GEOMETRIES = {
             ['H', (-math.sin(_h2o_half), 0.0, -math.cos(_h2o_half))]],
     'HF':  [['F', (0.0, 0.0, 0.0)],
             ['H', (0.0, 0.0, 0.917)]],
-    'NH3': c3v('N', 1.0124, 106.67),
+    # NH3: rounded coordinates shared with run_qed_ipea_benchmark.py and the
+    # Delta-QED-CCSD/DMRG anchors (r = 1.0124 A, HNH = 106.69 deg).
+    'NH3': [['N', (0.0, 0.0, 0.0)],
+            ['H', (0.93786, 0.0, -0.38129)],
+            ['H', (-0.5 * 0.93786, 0.8660254 * 0.93786, -0.38129)],
+            ['H', (-0.5 * 0.93786, -0.8660254 * 0.93786, -0.38129)]],
     'CH4': [['C', (0.0, 0.0, 0.0)],
             ['H', (_ch4_t, _ch4_t, _ch4_t)],
             ['H', (_ch4_t, -_ch4_t, -_ch4_t)],

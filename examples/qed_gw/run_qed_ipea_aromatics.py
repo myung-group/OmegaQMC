@@ -62,6 +62,20 @@ lowers the peak only by the (secondary) AO term and does not enlarge the
 set of molecules this script can run. Use it to shave the AO integral
 memory / transform time, not to reach the skipped cc-pVDZ acenes; and
 note DF carries a ~mHa error, so the paper-exact rows need auxbasis=None.
+
+QED_IPEA_SINGLET_GW=1 DOES attack the nso^4 wall, but only for the GW
+columns: it routes the closed-shell neutral G0W0/evGW through
+qed_polariton_singlet.run_qed_gw_singlet, whose auxiliary-basis dielectric
+reproduces the spin-orbital QP energies to ~1e-7 Ha with no nso^4 tensor
+and no dense ~2*Nov RPA diagonalisation (QED_IPEA_GW_SCREENING = 'aux-pade'
+default -- residue-free, the right choice for full-spectrum evGW; 'aux-cd'
+is more accurate on deep states but O(nmo^2 naux^3) per iteration and far
+slower at acene size). The charged Delta-QED-HF/CCSD states stay on the
+QED-UHF path. Since Delta-QED-CCSD still builds its own nso^4 tensor, the
+peak (and the runnable set) only actually shrinks with QED_IPEA_DO_CCSD=0;
+peak_gb accounts for both flags. Pair with QED_IPEA_AUXBASIS to remove the
+AO nao^4 term too, and the GW-only rows reach the cc-pVDZ acenes that the
+full spin-orbital protocol skips.
 =====================================================================
 """
 import json
@@ -75,11 +89,23 @@ from OmegaQMC.addons.qed_hf import run_qed_hf
 from OmegaQMC.addons.qed_uhf import run_qed_uhf
 from OmegaQMC.addons.qed_ccsd import run_qed_ccsd
 from OmegaQMC.addons.qed_gw import run_qed_gw
+from OmegaQMC.addons.qed_polariton_singlet import run_qed_gw_singlet
+
+
+def _envflag(name, default):
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ('1', 'true', 'yes', 'on')
+
 
 EV = 27.211386245988
 OMEGA = 0.415668           # Ha = 11.31 eV (same cavity as the whole table)
-MOLECULES = ('benzene', 'naphthalene', 'anthracene')
-DO_CCSD = True             # set False to skip the expensive Delta-QED-CCSD
+#MOLECULES = ('benzene', 'naphthalene', 'anthracene')
+MOLECULES = ('benzene', 'naphthalene')
+# Delta-QED-CCSD is the expensive nso^4 kernel; env-toggle so the singlet-GW
+# memory win below is actually reachable (see SINGLET_GW).
+DO_CCSD = _envflag('QED_IPEA_DO_CCSD', True)
 
 # Small basis for small-RAM machines; 'cc-pVDZ' reproduces the paper.
 BASIS = os.environ.get('QED_IPEA_BASIS', 'sto-3g')
@@ -95,6 +121,32 @@ BASIS = os.environ.get('QED_IPEA_BASIS', 'sto-3g')
 # ~mHa approximation error, so leave it None to reproduce the reference table.
 AUXBASIS = os.environ.get('QED_IPEA_AUXBASIS') or None
 
+# Route the closed-shell NEUTRAL G0W0/evGW through the singlet aux-basis GW
+# (qed_polariton_singlet.run_qed_gw_singlet) instead of the spin-orbital
+# run_qed_gw. It reproduces the spin-orbital QP energies to ~1e-7 Ha
+# (validated in validate_polariton_singlet.py) but never builds the dense
+# nso^4 tensor or dense-diagonalises the ~2*Nov RPA matrix -- screening comes
+# from an auxiliary-basis dielectric. Only the neutral GW is affected: the
+# charged Delta-QED-HF / Delta-QED-CCSD states are open-shell and keep the
+# QED-UHF path (the singlet module requires a restricted reference). Because
+# Delta-QED-CCSD still builds its own nso^4 tensor, this lowers the peak
+# working set -- and enlarges the runnable set -- only together with
+# QED_IPEA_DO_CCSD=0; with CCSD on it merely speeds/leans the GW step.
+SINGLET_GW = _envflag('QED_IPEA_SINGLET_GW', False)
+# Dielectric backend for the singlet GW. Default 'aux-pade' (analytic
+# continuation): no per-pole residues, so full-spectrum evGW stays cheap --
+# the imaginary-axis grid is built once per iteration and every QP solve is a
+# closed-form Pade evaluation; near-gap accuracy ~1e-4 Ha, ample for IP/EA
+# (HOMO/LUMO). 'aux-cd' (contour deformation) is more accurate on deep-core /
+# high-virtual states but re-inverts the naux x naux dielectric for EVERY pole
+# of EVERY orbital each evGW iteration -- O(n_outer * nmo^2 * naux^3), far
+# slower than even the dense path at acene size; use it only for a small
+# orbital window where deep-state accuracy matters.
+GW_SCREENING = os.environ.get('QED_IPEA_GW_SCREENING', 'aux-pade')
+if SINGLET_GW and GW_SCREENING not in ('aux-cd', 'aux-pade', 'dense'):
+    raise ValueError(f"QED_IPEA_GW_SCREENING={GW_SCREENING!r} not one of "
+                     "'aux-cd', 'aux-pade', 'dense'")
+
 
 def _total_ram_gb():
     try:
@@ -109,7 +161,7 @@ MEM_BUDGET_GB = float(os.environ.get(
     'QED_IPEA_MEM_GB', f"{0.70 * _total_ram_gb():.2f}"))
 
 
-def peak_gb(nao, nelec, auxbasis=None):
+def peak_gb(nao, nelec, auxbasis=None, singlet_gw=False, do_ccsd=True):
     """Rough peak working set (GB) of one run_molecule() call.
 
     Dominated by the dense nso^4 spin-orbital integral tensor shared by
@@ -122,13 +174,23 @@ def peak_gb(nao, nelec, auxbasis=None):
     secondary term: dense nao^4 without DF, or a ~4*nao^3 three-index
     factor with density fitting (auxbasis set). It does not change the
     nso^4-dominated wall but is the only term DF affects.
+
+    With ``singlet_gw`` the neutral GW no longer builds the nso^4 tensor
+    or the dense RPA matrix (aux-basis dielectric instead: a modest
+    naux^2 * n_freq grid + naux * nmo^2 MO factor), so the nso^4 term
+    survives only when ``do_ccsd`` keeps the Delta-QED-CCSD kernel.
     """
     nso = 2 * nao
-    tensor = nso ** 4 * 8 / 1e9
+    build_so_tensor = do_ccsd or not singlet_gw
+    tensor = nso ** 4 * 8 / 1e9 if build_so_tensor else 0.0
     nov = nelec * (nso - nelec)
-    rpa = (2 * (nov + 1)) ** 2 * 8 * 4 / 1e9
+    rpa = 0.0 if singlet_gw else (2 * (nov + 1)) ** 2 * 8 * 4 / 1e9
     ao = (4 * nao ** 3 if auxbasis else nao ** 4) * 8 / 1e9
-    return tensor + rpa + ao
+    aux = 0.0
+    if singlet_gw:                    # aux dielectric grid + MO DF factor
+        naux = 4 * nao
+        aux = (naux ** 2 * 100 + naux * nao ** 2) * 8 / 1e9
+    return tensor + rpa + ao + aux
 
 
 def acene(n_rings, aCC=1.40, aCH=1.09):
@@ -187,8 +249,17 @@ def run_molecule(name, lam):
     lumo = homo + 1
 
     # --- self-energy flavours (HOMO -> IP, LUMO -> EA) ---
-    g0 = run_qed_gw(qedhf, mode='G0W0', verbose=False)
-    ev = run_qed_gw(qedhf, mode='evGW', verbose=False)
+    # Neutral is closed-shell: optionally use the singlet aux-basis GW, which
+    # returns the same 'eps_HF'/'eps_QP' keys without the nso^4 spin-orbital
+    # tensor or the dense RPA diagonalisation.
+    if SINGLET_GW:
+        g0 = run_qed_gw_singlet(qedhf, mode='G0W0', screening=GW_SCREENING,
+                                verbose=False)
+        ev = run_qed_gw_singlet(qedhf, mode='evGW', screening=GW_SCREENING,
+                                verbose=False)
+    else:
+        g0 = run_qed_gw(qedhf, mode='G0W0', verbose=False)
+        ev = run_qed_gw(qedhf, mode='evGW', verbose=False)
     out['koop_IP'] = -g0['eps_HF'][homo] * EV
     out['koop_EA'] = -g0['eps_HF'][lumo] * EV
     out['g0w0_IP'] = -g0['eps_QP'][homo] * EV
@@ -237,12 +308,17 @@ LABELS = {'koop': 'Koopmans', 'dHF': 'dQED-HF', 'g0w0': 'G0W0',
 if __name__ == '__main__':
     print(f"basis = {BASIS!r},  auxbasis = {AUXBASIS!r} "
           f"({'density-fitted' if AUXBASIS else 'exact'}),  "
+          f"singlet_gw = {SINGLET_GW}"
+          + (f" ({GW_SCREENING})" if SINGLET_GW else "")
+          + f",  do_ccsd = {DO_CCSD},  "
           f"memory budget = {MEM_BUDGET_GB:.1f} GB "
           f"(physical RAM ~ {_total_ram_gb():.1f} GB)", flush=True)
     results = {}
     skipped = {}
     for name in MOLECULES:
-        est = peak_gb(build(name).nao, build(name).nelectron, auxbasis=AUXBASIS)
+        est = peak_gb(build(name).nao, build(name).nelectron,
+                      auxbasis=AUXBASIS, singlet_gw=SINGLET_GW,
+                      do_ccsd=DO_CCSD)
         if est > MEM_BUDGET_GB:
             skipped[name] = est
             print(f"... SKIP {name}: est. peak {est:.1f} GB > budget "

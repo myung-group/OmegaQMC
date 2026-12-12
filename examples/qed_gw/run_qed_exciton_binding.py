@@ -61,7 +61,9 @@ def _c3v(r, angle_deg):
     return r * sth, -r * cth
 
 
-_nh3_rho, _nh3_z = _c3v(1.0124, 106.67)       # r=1.0124 A, HNH=106.67 deg
+# Rounded coordinates shared with run_qed_ipea_benchmark.py and the
+# Delta-QED-CCSD/DMRG anchors (r = 1.0124 A, HNH = 106.69 deg).
+_nh3_rho, _nh3_z = 0.93786, -0.38129
 
 GEOMETRIES = {
     'H2O': [['O', (0.0, 0.0, 0.0)],

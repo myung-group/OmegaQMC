@@ -2,7 +2,8 @@
 
 Benchmarks the resonant Rabi splitting of the photon-augmented (non-TDA)
 polaritonic QED-BSE [Eq. bsepol] against exact polaritonic QED-FCI for
-H2O/STO-3G in a z-polarized cavity. The cavity is tuned (at lambda=0, the
+H2O/STO-3G in a z-polarized cavity with the nuclear center of mass at the
+origin. The cavity is tuned (at lambda=0, the
 photon decoupled) to a strongly z-bright state near 15.5 eV; at finite
 coupling that bright state Rabi-splits into a lower and an upper polariton
 (the two states of largest photon weight), and the splitting
@@ -11,9 +12,9 @@ coupling that bright state Rabi-splits into a lower and an upper polariton
 
 is compared between the two methods and against the two-level law
 Omega_R = sqrt(3) * lambda * sqrt(f), with f the lambda=0 oscillator
-strength of the bright root. Each method is tuned to its OWN bright state
-(BSE and FCI place it at slightly different energies), so the residual is
-oscillator-strength (exciton) quality, not the polaritonic construction.
+strength of the bright root. Each method is tuned to its own bright state
+(BSE and FCI place it at slightly different energies). The difference in
+oscillator strength accounts for most of the difference in splitting.
 
 Prints a lambda-scan table and writes qed_bse_polaritonic_fci_results.json.
 """
@@ -23,6 +24,7 @@ import os
 
 import numpy as np
 from pyscf import gto, scf, ao2mo
+from pyscf.data.elements import MASSES, charge
 from pyscf.fci import direct_spin1, cistring
 
 from OmegaQMC.addons.qed_hf import run_qed_hf
@@ -38,9 +40,12 @@ WIN_LO, WIN_HI = 13.0, 18.0      # eV window bracketing the bright state
 def build_mol():
     half = math.radians(104.5 / 2.0)
     hx, hz = math.sin(half), -math.cos(half)
-    return gto.M(atom=[['O', (0, 0, 0)], ['H', (hx, 0, hz)],
-                       ['H', (-hx, 0, hz)]],
-                 basis='sto-3g', unit='Angstrom', symmetry=False, verbose=0)
+    symbols = ('O', 'H', 'H')
+    positions = np.array([(0, 0, 0), (hx, 0, hz), (-hx, 0, hz)])
+    masses = [MASSES[charge(symbol)] for symbol in symbols]
+    positions -= np.average(positions, axis=0, weights=masses)
+    return gto.M(atom=list(zip(symbols, positions)), basis='sto-3g',
+                 unit='Angstrom', symmetry=False, verbose=0)
 
 
 def bright_bse(mol, omega, lam):

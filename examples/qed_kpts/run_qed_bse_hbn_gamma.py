@@ -16,7 +16,7 @@ periodized Coulomb interaction:
 * Cavity coupling: the length-gauge dipole operator does NOT exist
   under PBC, so the coupling matrix is built in the velocity gauge,
       d_pq = lambda . <p|r|q>_eff.
-  By default the exact-within-basis route is used (k-derivative of the
+  By default the full-Fock finite-basis route is used (k-derivative of the
   fixed-density Fock/overlap plus the intra-cell dipole term, see
   OmegaQMC.addons.qed_polariton_kpts), which captures the [r, Sigma_x]
   and [r, V_nl(pseudo)] commutators; velocity_gauge_dipole(exact=False)
@@ -132,22 +132,33 @@ def _gamma_kview(mf):
     return kmf
 
 
-def velocity_gauge_dipole(mf, exact=True, fd_delta=1e-4):
+def velocity_gauge_dipole(mf, exact=True, fd_delta=1e-4, cell_prim=None):
     """Velocity-gauge effective transition-dipole matrices r_eff[x][p,q]
     (MO basis, real at Gamma). Diagonal / degenerate pairs are zero.
 
-    exact=True (default): exact-within-basis route — k-derivative of the
+    exact=True (default): full-Fock finite-basis route — k-derivative of the
     fixed-density Fock/overlap plus the intra-cell dipole term — which
     captures the [r, V_nl(pseudo)] and [r, Sigma_x] commutators (see
     OmegaQMC.addons.qed_polariton_kpts). exact=False: bare momentum
     matrix elements, <p|r|q>_eff = i P_pq / (eps_q - eps_p) with
     P = i <del mu|nu> (int1e_ipovlp), commutator corrections neglected.
+
+    cell_prim: for a SUPERCELL, the primitive cell it was built from.
+    The exchange derivative of the exact route then transports the
+    density with the primitive sub-cell phases, which makes the result
+    identical to the primitive-mesh evaluation (no momentum-forbidden
+    dipoles). Omit for a primitive cell.
     """
     from OmegaQMC.addons.qed_polariton_kpts import (velocity_dipole_exact,
-                                                   velocity_dipole_bare)
+                                                   velocity_dipole_bare,
+                                                   subcell_offsets)
     kmf = _gamma_kview(mf)
     if exact:
-        rk, herm_dev = velocity_dipole_exact(kmf, delta=fd_delta)
+        tau = None
+        if cell_prim is not None:
+            tau = subcell_offsets(mf.cell, cell_prim)
+        rk, herm_dev = velocity_dipole_exact(kmf, delta=fd_delta,
+                                             subcell_offsets=tau)
         if herm_dev > 1e-3:
             print(f'  warning: velocity herm dev = {herm_dev:.2e}')
     else:
@@ -346,7 +357,7 @@ def run_system(nsc, basis, lam_abs, gw_mode, verbose=True,
               f'(two-level: {rabi_pred * EV:6.3f} eV)')
         pw = bse['photon_weight']
         top = np.argsort(pw)[::-1][:2]
-        print(f'    photon weights of LP/UP: '
+        print(f'    photon-coordinate strengths of LP/UP: '
               f'{pw[top[0]]:.3f} / {pw[top[1]]:.3f}')
         out['runs'][label] = {
             'lambda': lam_val, 'LP_eV': lp * EV, 'UP_eV': up * EV,

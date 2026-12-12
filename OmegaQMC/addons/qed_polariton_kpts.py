@@ -16,7 +16,8 @@ with the cavity-coupling matrix built in the VELOCITY gauge per k-point
 Two velocity routes are provided (``velocity=`` of
 :func:`build_kpts_quantities`):
 
-* ``'exact'`` (default): the exact-within-basis transition dipole from
+* ``'exact'`` (default; retained API name): the full-Fock finite-basis
+  transition dipole from
   the k-derivative of the fixed-density Fock/overlap matrices plus the
   intra-cell dipole (basis Berry-connection) term,
 
@@ -25,7 +26,7 @@ Two velocity routes are provided (``velocity=`` of
 
   with Pbar the Hermitized lattice-summed dipole integrals
   P_uv(k) = sum_R e^{ikR} <u 0|r|v R> (``int1e_r``). This is the
-  nonorthogonal-basis momentum formula of Lee, Kim & Son
+  nonorthogonal-basis momentum formula of Lee, Lee, Fukuda & Ozaki
   [PRB 98, 115115 (2018), Eq. (7)] divided by the transition energy;
   it captures the [r, V_nl(pseudo)] and [r, Sigma_x] commutators that
   the bare-momentum route neglects, and reduces exactly to the
@@ -38,7 +39,16 @@ Two velocity routes are provided (``velocity=`` of
   component at momentum transfer q = delta (the exxdiv=None spike),
   whereas the rigid shift keeps every transfer exactly on-mesh and
   equals the fixed-density dK/dk in the thermodynamic limit
-  (integration by parts over the BZ).
+  (integration by parts over the BZ). The transported density must be
+  the SAME object in every representation: on a primitive mesh each
+  D(k) is carried to k + dk unchanged, which in a Gamma-only supercell
+  of that mesh corresponds to D_{mu tau, nu tau'} exp(i dk.(tau-tau'))
+  with tau the primitive sub-cell offsets of the AOs. Supercell
+  evaluations therefore pass ``subcell_offsets`` (helper
+  :func:`subcell_offsets`); without the phase the rigid shift breaks
+  primitive translation symmetry and the supercell acquires spurious
+  momentum-forbidden dipoles (0.5 a.u. on hBN gth-szv 2x2), while the
+  momentum-allowed elements are unaffected.
 
 * ``'bare'``: the historical route, r_eff_pq = i P_pq/(eps_q - eps_p)
   from the bare int1e_ipovlp momentum matrix elements (commutator
@@ -50,12 +60,13 @@ is a genuine reformulation under PBC. GW and the static W are purely
 electronic; the photon appears once, explicitly, in the BSE
 excitation space.
 
-Coupling-strength convention: ``lambda_cav`` is the coupling of the
-single cavity mode to the WHOLE Born-von-Karman supercell (N_k cells).
-A Gamma-only supercell calculation with coupling lambda is reproduced
-by the equivalent k-mesh with the same lambda; to compare meshes at
-fixed collective Rabi splitting, keep lambda fixed (the per-cell
-coupling then scales as it must, ~ 1/sqrt(N_k)).
+Coupling-strength convention: ``lambda_cav`` is the mode-amplitude
+parameter for the WHOLE Born-von Karman supercell (N_k cells).  A
+Gamma-only supercell calculation with coupling lambda is reproduced by
+the equivalent k-mesh with the same lambda.  At fixed lambda the
+collective splitting grows as sqrt(N_k); the intensive, fixed-cavity
+comparison instead keeps ``lambda_cell = lambda*sqrt(N_k)`` fixed, i.e.
+uses ``lambda = lambda_cell/sqrt(N_k)``.
 
 DF conventions (pyscf GDF, momentum-conserving):
 
@@ -106,21 +117,19 @@ which converges only ~ 1/L_z in the interlayer distance
 Validation: a Gamma-centred 2x2 mesh on the primitive cell reproduces
 the Gamma-only 2x2 supercell (HF, evGW QP energies, TDA and full
 polaritonic BSE spectra) at the 1e-7 level with velocity='bare' —
-see examples/qed_gw/validate_qed_bse_kpts_hbn.py; the equivalence
+    see examples/qed_kpts/validate_qed_bse_kpts_hbn.py; the equivalence
 holds identically on the sign-split dimension = 2 path, and the
 dimension = 2 results are the L_z -> infinity limit of the
 vacuum-slab series — see
-examples/qed_gw/validate_qed_bse_kpts_2d.py (machinery validations
+    examples/qed_kpts/validate_qed_bse_kpts_2d.py (machinery validations
 are pinned to velocity='bare'). The exact velocity
 route is validated independently (isolated-molecule length-gauge
 limit; r_nm = i <u_nk|u_m,k+q>/q vertex identity on periodic hBN;
-Hellmann-Feynman band velocities; delta-convergence). Note that the
-exact route is representation-covariant only up to
-basis-incompleteness residuals: evaluated in a SUPERCELL it acquires
-small spurious momentum-forbidden couplings that the primitive-mesh
-evaluation excludes by construction (k-diagonal), so the primitive
-mesh is canonical — the effect on hBN gth-szv 2x2 polaritons is
-quantified in examples/qed_gw/run_qed_velocity_exact_check.py.
+Hellmann-Feynman band velocities; delta-convergence). With the
+phase-transported exchange derivative the exact route is
+representation covariant as well: the Gamma-only 2x2 supercell and the
+2x2 mesh give the same full-Fock dipoles, oscillator strengths and
+polariton energies — see examples/qed_gw/run_qed_velocity_exact_check.py.
 """
 
 import math
@@ -136,18 +145,63 @@ EV = 27.211386245988
 # ---------------------------------------------------------------------------
 # Velocity-gauge transition dipoles
 # ---------------------------------------------------------------------------
-def _fd_fock_ovlp(kmf, delta=1e-4):
+def subcell_offsets(cell, cell_prim, tol=1e-6):
+    """Per-AO primitive sub-cell offsets tau (nao, 3) of a supercell built
+    from ``cell_prim``: the primitive lattice vector that carries the
+    primitive basis atom onto the supercell atom hosting the AO. Needed
+    by :func:`velocity_dipole_exact` to phase-transport the density in
+    the rigid-shift exchange derivative (module docstring); for a
+    primitive cell every offset is zero."""
+    cs = cell.atom_coords()
+    cp = cell_prim.atom_coords()
+    a_p = cell_prim.lattice_vectors()
+    inv = np.linalg.inv(a_p.T)
+    slc = cell.aoslice_by_atom()
+    tau = np.zeros((cell.nao_nr(), 3))
+    for ia in range(cell.natm):
+        sym = cell.atom_symbol(ia)
+        found = None
+        for jp in range(cell_prim.natm):
+            if cell_prim.atom_symbol(jp) != sym:
+                continue
+            d = cs[ia] - cp[jp]
+            n = np.round(inv @ d)
+            if np.linalg.norm(a_p.T @ n - d) < tol:
+                found = a_p.T @ n
+                break
+        if found is None:
+            raise ValueError(f'supercell atom {ia} ({sym}) is not a '
+                             'primitive-lattice translate of cell_prim')
+        tau[slc[ia, 2]:slc[ia, 3]] = found
+    return tau
+
+
+def _fd_fock_ovlp(kmf, delta=1e-4, subcell_offsets=None):
     """dF[x][k], dS[x][k] (AO basis) by central finite differences at
     k +/- delta e_x with the converged density held fixed. hcore, S and
     the Hartree J are evaluated at shifted band k-points (smooth in k);
     the HF exchange is evaluated on rigidly shifted meshes so every
-    momentum transfer stays exactly on-mesh (see module docstring)."""
+    momentum transfer stays exactly on-mesh (see module docstring).
+
+    ``subcell_offsets`` (nao, 3): primitive sub-cell offsets tau of the
+    AOs when ``kmf.cell`` is a supercell of a smaller primitive cell
+    (:func:`subcell_offsets`). The density transported to the shifted
+    mesh then carries the phase exp(i dk.(tau_mu - tau_nu)), which is
+    exactly the transport the primitive-mesh evaluation performs, so
+    the derivative is representation covariant (no spurious
+    momentum-forbidden dipoles). None or zeros = primitive-cell
+    convention."""
     from pyscf.pbc import df as pbcdf
     cell = kmf.cell
     kpts = np.asarray(kmf.kpts).reshape(-1, 3)
     nk = len(kpts)
     nao = cell.nao_nr()
-    dm = kmf.make_rdm1()
+    dm = np.asarray(kmf.make_rdm1())
+    if subcell_offsets is not None:
+        tau = np.asarray(subcell_offsets, dtype=float).reshape(nao, 3)
+        dtau = tau[:, None, :] - tau[None, :, :]              # (nao, nao, 3)
+    else:
+        dtau = None
     kb = []
     for x in range(3):
         e = np.zeros(3)
@@ -171,7 +225,11 @@ def _fd_fock_ovlp(kmf, delta=1e-4):
             df_s = pbcdf.GDF(cell, kpts=mesh_s)
             if auxbasis is not None:
                 df_s.auxbasis = auxbasis
-            K[x, s] = np.asarray(df_s.get_jk(dm, kpts=mesh_s, with_j=False,
+            dm_s = dm
+            if dtau is not None:
+                # phase-transported density: D -> D exp(i dk.(tau - tau'))
+                dm_s = dm * np.exp(1j * (dtau @ (sgn * e)))[None]
+            K[x, s] = np.asarray(df_s.get_jk(dm_s, kpts=mesh_s, with_j=False,
                                              exxdiv=None)[1])
 
     F = HJ - 0.5 * K
@@ -180,18 +238,21 @@ def _fd_fock_ovlp(kmf, delta=1e-4):
     return dF, dS
 
 
-def velocity_dipole_exact(kmf, delta=1e-4, deg_tol=1e-6):
+def velocity_dipole_exact(kmf, delta=1e-4, deg_tol=1e-6,
+                          subcell_offsets=None):
     """Exact-within-basis velocity-gauge transition dipoles, one
     (3, nmo, nmo) complex Hermitian array per k-point (module
     docstring). Returns (r_eff, herm_dev) with herm_dev the maximal
     pre-symmetrization Hermiticity deviation (finite-difference noise
-    diagnostic)."""
+    diagnostic). Pass ``subcell_offsets`` (:func:`subcell_offsets`)
+    when ``kmf.cell`` is a supercell, so that the exchange derivative
+    is transported consistently with the primitive-mesh convention."""
     cell = kmf.cell
     kpts = np.asarray(kmf.kpts).reshape(-1, 3)
     nk = len(kpts)
     C = [np.asarray(kmf.mo_coeff[k]) for k in range(nk)]
     eps = [np.asarray(kmf.mo_energy[k]) for k in range(nk)]
-    dF, dS = _fd_fock_ovlp(kmf, delta)
+    dF, dS = _fd_fock_ovlp(kmf, delta, subcell_offsets=subcell_offsets)
     rints = cell.pbc_intor('int1e_r', comp=3, kpts=kpts)
     nao = cell.nao_nr()
     nmo = C[0].shape[1]
@@ -262,12 +323,14 @@ def _k_maps(cell, kpts, tol=6):
 
 
 def build_kpts_quantities(kmf, verbose=True, velocity='exact',
-                          fd_delta=1e-4):
+                          fd_delta=1e-4, subcell_offsets=None):
     """Reference quantities from a converged KRHF/GDF calculation:
     MO energies, the DF factors L[ki][kj] (1/sqrt(nk) folded in), the
     per-q auxiliary metric s(q) (sign-split low-dimensional GDF) and
     the velocity-gauge effective dipole matrices r_eff(k) (``velocity``
-    selects the 'exact' or 'bare' route, module docstring)."""
+    selects the 'exact' or 'bare' route, module docstring;
+    ``subcell_offsets`` is only needed for supercell references, see
+    :func:`velocity_dipole_exact`)."""
     cell = kmf.cell
     kpts = kmf.kpts
     nk = len(kpts)
@@ -309,7 +372,8 @@ def build_kpts_quantities(kmf, verbose=True, velocity='exact',
 
     # velocity-gauge effective transition dipoles
     if velocity == 'exact':
-        r_eff, herm_dev = velocity_dipole_exact(kmf, delta=fd_delta)
+        r_eff, herm_dev = velocity_dipole_exact(
+            kmf, delta=fd_delta, subcell_offsets=subcell_offsets)
     elif velocity == 'bare':
         r_eff = velocity_dipole_bare(kmf)
         herm_dev = 0.0
@@ -417,10 +481,13 @@ def _sigma_cd_kpts(Wt_p, spline, freqs_all, quad_w, eps_used, occ_flat,
 
 def run_kgw_electronic(kq, mode='evGW', eta=1e-3, max_iter=8, tol=1e-4,
                        n_freq=100, freq_scale=0.5, inner_max=50,
-                       inner_tol=1e-9, verbose=True):
+                       inner_tol=1e-9, verbose=True, strict=True):
     """Purely electronic evGW/G0W0 quasiparticle energies on the k-mesh
     (dRPA screening, aux-basis dielectric, contour deformation).
-    Returns a list of QP energy arrays, one per k-point."""
+    Returns a list of QP energy arrays, one per k-point.  With
+    ``strict=True`` (default), an evGW run that reaches ``max_iter``
+    without satisfying ``tol`` raises instead of silently returning an
+    unconverged spectrum."""
     nk, no, nmo, naux = kq['nk'], kq['nocc'], kq['nmo'], kq['naux']
     eps_HF = [e.copy() for e in kq['eps']]
     quad_f, quad_w = _imag_freq_grid(n_freq, freq_scale)
@@ -435,6 +502,7 @@ def run_kgw_electronic(kq, mode='evGW', eta=1e-3, max_iter=8, tol=1e-4,
 
     eps_cur = [e.copy() for e in eps_HF]
     n_outer = max_iter if mode == 'evGW' else 1
+    delta = math.inf
     for outer in range(1, n_outer + 1):
         chan = {iq: _q_channels(kq, eps_cur, iq) for iq in range(nk)}
         # Wt[kp, freq, p, (km, m)] — real by Hermiticity of Lam_eff
@@ -481,6 +549,11 @@ def run_kgw_electronic(kq, mode='evGW', eta=1e-3, max_iter=8, tol=1e-4,
         if mode != 'evGW' or delta < tol:
             break
 
+    if mode == 'evGW' and delta >= tol and strict:
+        raise RuntimeError(
+            f'evGW did not converge in {max_iter} iterations: '
+            f'max |d eps^GW| = {delta:.3e} Ha (tol = {tol:.3e} Ha)')
+
     if verbose:
         homo = max(e[no - 1] for e in eps_cur)
         lumo = min(e[no] for e in eps_cur)
@@ -525,14 +598,17 @@ def _solve_rpa_cplx(A, B, imag_tol=1e-6):
 # Polaritonic BSE on the k-mesh (photon explicit at q = 0)
 # ---------------------------------------------------------------------------
 def run_qed_bse_kpts(kq, omega_cav, lambda_cav, eps_QP=None, tda=False,
-                     herm_tol=1e-6, verbose=True):
+                     herm_tol=1e-6, verbose=True, strict=True):
     """Singlet polaritonic BSE over the k-mesh with one explicit q = 0
     photon channel. lambda_cav couples the mode to the whole BvK
     supercell (see module docstring); eps_QP defaults to the KRHF
     eigenvalues (BSE@HF).
 
-    Returns dict with 'Omega', 'f_osc' (velocity gauge),
-    'photon_weight', 'omega_cav'.
+    Returns a dict with ``Omega`` and ``f_osc`` (velocity gauge).  The
+    legacy ``photon_weight`` key is the photon-coordinate transition
+    strength ``|(U+V)_ph|^2``; it is not a probability.  The explicit
+    ``photon_metric_contribution`` key contains
+    ``|U_ph|^2-|V_ph|^2`` (and equals ``|U_ph|^2`` in TDA).
     """
     nk, no, nmo = kq['nk'], kq['nocc'], kq['nmo']
     nv = nmo - no
@@ -604,18 +680,24 @@ def run_qed_bse_kpts(kq, omega_cav, lambda_cav, eps_QP=None, tda=False,
     if not tda:
         devB = float(np.max(np.abs(B - B.T)))
         B = 0.5 * (B + B.T)
-    if verbose and max(devA, devB) > herm_tol:
-        print(f'  warning: block-symmetry deviation A: {devA:.2e}, '
-              f'B: {devB:.2e}')
+    if max(devA, devB) > herm_tol:
+        msg = (f'block-symmetry deviation A: {devA:.2e}, B: {devB:.2e} '
+               f'(tol = {herm_tol:.2e})')
+        if strict:
+            raise RuntimeError(msg)
+        if verbose:
+            print(f'  warning: {msg}')
 
     if tda:
         Omega, U = la.eigh(A)
         XpY = U
         ph_amp = U[-1, :]
+        ph_metric = np.abs(U[-1, :]) ** 2
     else:
         Omega, U, V = _solve_rpa_cplx(A, B)
         XpY = U + V
         ph_amp = XpY[-1, :]
+        ph_metric = np.abs(U[-1, :]) ** 2 - np.abs(V[-1, :]) ** 2
 
     # velocity-gauge singlet oscillator strengths
     f_osc = np.zeros_like(Omega)
@@ -643,7 +725,11 @@ def run_qed_bse_kpts(kq, omega_cav, lambda_cav, eps_QP=None, tda=False,
         'tda': bool(tda),
         'Omega': Omega,
         'f_osc': f_osc,
+        # Backward-compatible alias.  This is a coordinate transition
+        # strength, not a normalized photon population.
         'photon_weight': np.abs(ph_amp) ** 2,
+        'photon_coordinate_strength': np.abs(ph_amp) ** 2,
+        'photon_metric_contribution': ph_metric,
         'omega_cav': float(omega_cav),
         'novk': novk,
     }
