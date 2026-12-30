@@ -352,7 +352,7 @@ def test_net_force_error_from_its_own_series(tmp_path):
     out, _ = _run(tmp_path, ess_min=0)
     text = out['force'][1]
     _, dnet = _net_line(text, 'Total force on system')
-    series = []
+    series, d_enr, lp = [], [], []
     with h5py.File(str(tmp_path / 'syn.grd.h5'), 'r') as f:
         e_v = np.mean([f['local_energies'][f'{b}'][()]
                        for b in range(N_BLOCKS)])
@@ -363,8 +363,13 @@ def test_net_force_error_from_its_own_series(tmp_path):
             tot = (f['grd_nn'][()] + g[0] + g[1]
                    + 2.0 * (el - e_v)[..., None, None] * g[2])
             series.append(tot.mean(axis=(0, 1)).sum(axis=0))
+            d_enr.append(el.mean() - e_v)
+            lp.append(g[2].mean(axis=(0, 1)).sum(axis=0))
+    # with the fluctuation of E_V in the Pulay term
+    series = (np.array(series)
+              - 2.0 * np.array(d_enr)[:, None] * np.mean(lp, axis=0))
     np.testing.assert_allclose(
-        dnet, fft_block_error(np.array(series)), rtol=2e-5,
+        dnet, fft_block_error(series), rtol=2e-5,
     )
     assert np.all(dnet > 1e-3)
     assert 'Total torque (about center of mass)\n' in text
@@ -1133,3 +1138,133 @@ def test_blue_error_matches_spread_of_blue_mean():
     # the state with the smaller noise carries more weight
     assert np.median(np.array(ws)[:, 0]) > 0.5
 
+
+
+# ---------------------------------------------------------------------------
+# The error bars include the fluctuation of E_V in the Pulay term.
+#
+# The force uses 2 <(E_L - E_V) dlnpsi/dR> with E_V the mean over the
+# same blocks.  Block series formed at fixed E_V carry an extra
+# 2 <dlnpsi/dR> (E_b - E_V), which averages to zero in the force but
+# not in the scatter of the blocks, so the printed errors came out too
+# large whenever <dlnpsi/dR> is not zero.  On synthetic files with a
+# large <dlnpsi/dR> these tests check, in both layouts,
+#
+# * that adding a constant to dlnpsi/dR of the reference state changes
+#   neither its forces nor their errors;
+# * that the printed errors of the reference, of a weighted secondary
+#   state and of their BLUE match the spread of the forces over
+#   independent replicas.
+# ---------------------------------------------------------------------------
+
+
+N_BLOCKS_cen, N_SAMP_cen = 60, 40
+
+
+def _write_cen(path, seed, layout, shift=0.0, g0=3.0):
+    """Gradient file with E_L correlated within blocks, 2 states.
+
+    Every block has a common energy offset, so that E_b - E_V is large;
+    <dlnpsi/dR> = g0 + shift for the reference and g0 for the
+    secondary state, whose weights and E_L(T R) differ from the
+    reference's.
+    """
+    rng = np.random.default_rng(seed)
+    T, n = N_BLOCKS_cen, N_SAMP_cen
+    e = (rng.normal(size=(T, n)) + 0.5 * rng.normal(size=(T, 1)) - 1.1)
+    w = np.exp(0.2 * rng.normal(size=(T, n)))
+    e_t = e + 0.1 * rng.normal(size=(T, n))
+    x = 0.3 * rng.normal(size=(T, n, 2, 3))
+    x_t = 0.3 * rng.normal(size=(T, n, 2, 3))
+    lp = g0 + rng.normal(size=(T, n, 2, 3))
+    lp_t = g0 + rng.normal(size=(T, n, 2, 3))
+    data = {
+        '': (np.ones((T, n)), e, x, lp + shift),
+        LABEL: (w, e_t, x_t, lp_t),
+    }
+    with h5py.File(path, 'w') as f:
+        g = f.create_group('system')
+        g['atom_symbols'] = np.bytes_('H H')
+        g['atom_coords'] = COORDS
+        g['units'] = np.bytes_('Bohr')
+        g['atom_fragment_map'] = np.array([1, 2])
+        f['grd_nn'] = np.zeros((2, 3))
+        if layout == 'grouped':
+            f.attrs['grd_storage'] = 'grouped'
+            c = -1.0
+            gg = f.create_group('grouped')
+            gg.attrs['state_labels'] = list(data)
+            gg['block_index'] = np.arange(T)
+            gg['shift'] = np.full(T, c)
+            gg['n'] = np.full((T, 1), n)
+
+            def put(name, fn):
+                gg[name] = np.stack(
+                    [fn(*d) for d in data.values()], axis=1)[:, :, None]
+            put('sum_w', lambda w, e, x, lp: w.sum(1))
+            put('sum_w2', lambda w, e, x, lp: (w * w).sum(1))
+            put('max_w', lambda w, e, x, lp: w.max(1))
+            put('sum_we', lambda w, e, x, lp: (w * (e - c)).sum(1))
+            put('sum_we2',
+                lambda w, e, x, lp: (w * (e - c) ** 2).sum(1))
+            put('max_abs_de', lambda w, e, x, lp: np.zeros(T))
+            put('n_screened',
+                lambda w, e, x, lp: np.zeros(T, dtype=int))
+            put('sum_w_grd_ee_en',
+                lambda w, e, x, lp: np.einsum('bs,bsnk->bnk', w, x))
+            put('sum_w_grd_ke',
+                lambda w, e, x, lp: np.zeros((T, 2, 3)))
+            put('sum_w_grd_logpsi',
+                lambda w, e, x, lp: np.einsum('bs,bsnk->bnk', w, lp))
+            put('sum_w_e_grd_logpsi',
+                lambda w, e, x, lp: np.einsum(
+                    'bs,bsnk->bnk', w * (e - c), lp))
+            return
+        for grp in ('local_energies', 'fragment_weights') + GRD_KEYS:
+            f.create_group(grp).create_group(LABEL)
+        for lab, (wt, en, xx, ll) in data.items():
+            for b in range(T):
+                key = f'{lab}/{b}' if lab else f'{b}'
+                f['local_energies'][key] = (
+                    en[b] if lab else en[b].reshape(4, -1))
+                f['grd_ee_en'][key] = xx[b]
+                f['grd_ke'][key] = np.zeros_like(xx[b])
+                f['grd_logpsi'][key] = ll[b]
+                if lab:
+                    f['fragment_weights'][key] = wt[b]
+
+
+def _run_cen(tmp_path, seed, layout, **kw):
+    pre = str(tmp_path / f'cen{seed}')
+    _write_cen(pre + '.grd.h5', seed, layout, **kw)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        force.postproc_h5_pgcs(prefix=pre, logfile=pre + '.log',
+                               project_sum_rules=False)
+    with open(pre + '.log') as fh:
+        text = fh.read()
+    h = 'Total forces (-gradients)'
+    rows = (_rows(_section(text, None), h),
+            _rows(_section(text, LABEL), h),
+            _rows(text, 'Total forces (-gradients, averaged)'))
+    return [np.stack([r[:, ::2], r[:, 1::2]]) for r in rows]
+
+
+@pytest.mark.parametrize('layout', ['samples', 'grouped'])
+def test_force_error_invariant_to_logpsi_shift(tmp_path, layout):
+    a = _run_cen(tmp_path, 0, layout, g0=0.0)[0]
+    b = _run_cen(tmp_path, 0, layout, g0=0.0, shift=5.0)[0]
+    np.testing.assert_allclose(b, a, rtol=2e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize('layout', ['samples', 'grouped'])
+def test_force_error_matches_replica_spread(tmp_path, layout):
+    R = 60
+    runs = [_run_cen(tmp_path, s, layout) for s in range(R)]
+    for k in range(3):                  # reference, secondary, BLUE
+        val = np.array([r[k][0] for r in runs])      # (R, 2, 3)
+        err = np.array([r[k][1] for r in runs])
+        ratio = np.sqrt((err ** 2).mean() / val.var(axis=0, ddof=1).mean())
+        # 6 components x 60 replicas: ~5% statistical uncertainty;
+        # without the centering the ratio is above 2
+        assert 0.85 < ratio < 1.15

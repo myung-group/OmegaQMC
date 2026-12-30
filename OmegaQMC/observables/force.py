@@ -2387,6 +2387,46 @@ def _cs_accumulate_sums(acc, w_sum, y_sum, d_sum, n, dmax):
     acc['n_blk'].append(int(n))
 
 
+def _center_block_series(series, d_series, d_enr):
+    """Block series whose scatter is that of the force estimate.
+
+    The Pulay term ``2 <(E_L - E_V) dlnpsi/dR>`` uses the mean E_V of
+    all analysed blocks, so the estimate depends on the samples
+    through E_V as well.  A series formed with E_V held fixed misses
+    that dependence: it carries the fluctuation ``2 <dlnpsi/dR>
+    (E_b - E_V)`` of the block energies E_b, which cancels in the
+    estimate itself.  The delta-method series
+
+        G_b + <dG/dE_V> (E_b - E_V)
+
+    removes it; it is the series of the covariance ``2 cov(E_L,
+    dlnpsi/dR)``, unchanged when a constant is added to dlnpsi/dR.
+    Its mean is that of *series*, because ``sum_b d_enr = 0``.
+
+    Parameters
+    ----------
+    series : array_like, shape (T, natom, 3)
+        Per-block gradients G_b, formed with the common E_V.
+    d_series : array_like, shape (T, natom, 3)
+        Their derivatives dG_b/dE_V, ``-2 <w dlnpsi/dR>_b / <w>_b``
+        (plus the parameter-response part, if any).
+    d_enr : array_like, shape (T,)
+        ``(sum_b E_L - n_b E_V) / nbar`` of the reference samples of
+        each block, E_b - E_V for blocks of equal size.  E_V is the
+        reference mean for every state, so this is the reference
+        series for the secondary states too.
+    """
+    series = np.asarray(series, dtype=np.float64)
+    d_series = np.asarray(d_series, dtype=np.float64)
+    # an undefined (nan) block, where a state's weights sum to zero,
+    # stays nan without spreading to the others
+    ok = np.isfinite(d_series).all(axis=(1, 2))
+    if not ok.any():
+        return series
+    slope = d_series[ok].mean(axis=0)
+    return series + np.asarray(d_enr)[:, None, None] * slope
+
+
 def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
     """One block's force terms per state from the grouped layout.
 
@@ -2409,9 +2449,11 @@ def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
     -------
     dict
         Per state: ``(block_mean, ee_en_sum, ke_sum, pulay_sum,
-        w_sum, cs)``, the sums over the block weighted by w, with
-        ``cs = (w_sum, y_sum, d_sum, n, dmax)`` for
-        :func:`_cs_accumulate_sums` (``None`` for the reference).
+        w_sum, cs, d_bmean)``, the sums over the block weighted by w,
+        with ``cs = (w_sum, y_sum, d_sum, n, dmax)`` for
+        :func:`_cs_accumulate_sums` (``None`` for the reference) and
+        ``d_bmean`` the derivative of ``block_mean`` with respect to
+        E_V, for :func:`_center_block_series`.
     """
     vec = rd.vectors(block_cnt)
     nn = np.asarray(grd_nn, dtype=np.float64)
@@ -2433,13 +2475,15 @@ def _grouped_block_terms(rd, block_cnt, states, grd_nn, enr_mean):
         bmean = ((w_sum * nn + ee.sum(axis=0) + ke.sum(axis=0)
                   + pul.sum(axis=0)) / w_sum if w_sum > 0.0
                  else np.full_like(nn, np.nan))
+        d_bmean = (-2.0 * vec['sum_w_grd_logpsi'][k].sum(axis=0) / w_sum
+                   if w_sum > 0.0 else np.full_like(nn, np.nan))
         cs = None
         if label is not None:
             cs = (w_sum,
                   float(sc['sum_we'].sum()) + (c - enr_mean) * w_sum,
                   d_sum, n_tot, float(sc['max_abs_de'].max()))
         out[label] = (bmean, ee.sum(axis=0), ke.sum(axis=0),
-                      pul.sum(axis=0), w_sum, cs)
+                      pul.sum(axis=0), w_sum, cs, d_bmean)
     return out
 
 
@@ -2576,7 +2620,11 @@ nuclear forces using PGCS.
     per state and averaged) comes from the walker-averaged per-block
     series of that quantity and its integrated autocorrelation time
     (:func:`OmegaQMC.utils.fft_block_error`), so it accounts for
-    correlation between blocks.  These are the variances of the
+    correlation between blocks.  The series includes the dependence of
+    the Pulay term on the sampled E_V (:func:`_center_block_series`),
+    which leaves every per-state force unchanged and removes noise
+    from its error that the force does not have.  These are the
+    variances of the
     covariance :func:`OmegaQMC.utils.blue_combine_states` combines
     the states with, and of the covariance the sum-rule projection
     is weighted by and propagates; both take the correlations from
@@ -2833,6 +2881,14 @@ nuclear forces using PGCS.
             / sum(block_sizes[equil_cutoff:])
         )
 
+        # Deviation of each analysed block's energy from E_V, for the
+        # error bars (see _center_block_series); sums to zero.
+        n_ana = np.asarray(block_sizes[equil_cutoff:], dtype=np.float64)
+        d_enr_blk = (
+            np.asarray(block_sums[equil_cutoff:], dtype=np.float64)
+            - enr_mean * n_ana
+        ) / n_ana.mean()
+
         grd_nn = jnp.asarray(f['grd_nn'][()])
 
         # Which estimator wrote the file (absent in older files).
@@ -2935,6 +2991,8 @@ nuclear forces using PGCS.
         # block so peak RAM stays O(num_nuc) rather than
         # growing as O(num_blocks * num_walkers).
         grd_blockmean_list = {s: [] for s in states}
+        # d(block mean)/dE_V of the same terms.
+        d_blockmean_list = {s: [] for s in states}
         # Correlated-sampling diagnostics of each secondary
         # state (per-block scalars only).
         cs_acc = {
@@ -2967,12 +3025,13 @@ nuclear forces using PGCS.
                     rd, block_cnt, states, grd_nn, enr_mean,
                 )
                 for state_label in states:
-                    bmean, ee_s, ke_s, pu_s, w_s, cs = (
+                    bmean, ee_s, ke_s, pu_s, w_s, cs, d_bmean = (
                         terms[state_label]
                     )
                     grd_blockmean_list[state_label].append(
                         jnp.asarray(bmean)
                     )
+                    d_blockmean_list[state_label].append(d_bmean)
                     grd_ee_en_sum[state_label] = (
                         grd_ee_en_sum[state_label] + ee_s[None]
                     )
@@ -3093,6 +3152,9 @@ nuclear forces using PGCS.
                     + grd_ee_en + grd_ke + grd_pulay
                 )
 
+                # dF/dE_V of the local terms (error bars only)
+                d_grd_sw = -2.0 * grd_logpsi
+
                 # Parameter-response correction
                 if (
                     dp_dR is not None
@@ -3115,6 +3177,9 @@ nuclear forces using PGCS.
                         'swi,inK->swnK', cv, dp_dR,
                     )
                     grd_tot_sw = grd_tot_sw + delta_f
+                    d_grd_sw = d_grd_sw - 2.0 * jnp.einsum(
+                        'swi,inK->swnK', O_p, dp_dR,
+                    )
 
                 # ``frag_w`` for combo states was already
                 # read into ``block_data`` above.
@@ -3139,6 +3204,9 @@ nuclear forces using PGCS.
                 if frag_w is None:
                     grd_blockmean_list[state_label].append(
                         grd_tot_sw.mean(axis=0).mean(axis=0)
+                    )
+                    d_blockmean_list[state_label].append(
+                        np.asarray(d_grd_sw.mean(axis=(0, 1)))
                     )
                     grd_ee_en_sum[state_label] = (
                         grd_ee_en_sum[state_label]
@@ -3165,6 +3233,11 @@ nuclear forces using PGCS.
                     / w_blk if w_blk > 0.0
                     else jnp.full_like(grd_nn, jnp.nan)
                 )
+                d_blockmean_list[state_label].append(np.asarray(
+                    jnp.einsum('sw,swnk->nk', frag_w, d_grd_sw)
+                    / w_blk if w_blk > 0.0
+                    else jnp.full_like(grd_nn, jnp.nan)
+                ))
                 # The ee+eN / KE / Pulay rows of a secondary state
                 # are its means weighted by w over all analysed
                 # samples, as in the grouped layout.
@@ -3182,6 +3255,16 @@ nuclear forces using PGCS.
         # reference NN gradient tensor.
         num_nuc = int(grd_nn.shape[0])
 
+        # The force series all errors and BLUE covariances are formed
+        # from, with the fluctuation of E_V included.
+        grd_series = {
+            s: _center_block_series(
+                jnp.stack(grd_blockmean_list[s]), d_blockmean_list[s],
+                d_enr_blk,
+            )
+            for s in states if grd_blockmean_list[s]
+        }
+
         # Kappa of every force component of every state: its
         # per-state error (fft_block_error), the diagonal of its
         # BLUE covariance.  One correlation bin size per
@@ -3196,8 +3279,8 @@ nuclear forces using PGCS.
         comp_kappa = {}
         zero_w_blocks = {}
         for s in states:
-            if valid_samples_count[s] > 0 and grd_blockmean_list[s]:
-                ser = np.asarray(jnp.stack(grd_blockmean_list[s]))
+            if valid_samples_count[s] > 0 and s in grd_series:
+                ser = grd_series[s]
                 bad = ~np.isfinite(ser.reshape(len(ser), -1)).all(1)
                 if bad.any():
                     zero_w_blocks[s] = (int(bad.sum()), len(ser))
@@ -3205,8 +3288,8 @@ nuclear forces using PGCS.
                 comp_kappa[s] = block_kappas(
                     ser.reshape(len(ser), -1), nan_to=None,
                 ).reshape(num_nuc, 3)
-        n_blk_all = (len(grd_blockmean_list[None])
-                     if grd_blockmean_list[None] else len(block_nums))
+        n_blk_all = (len(grd_series[None])
+                     if None in grd_series else len(block_nums))
         frag_states = (
             _fragment_states(atom_frag_map, blue_states)
             if atom_frag_map is not None and combo_labels else None
@@ -3245,12 +3328,9 @@ nuclear forces using PGCS.
 
                 # Per-block walker-averaged force series,
                 # (num_blocks, num_nuc, 3); ``grd_tot`` is
-                # its mean over blocks.  Both follow directly
-                # from the per-block reductions accumulated in
-                # the streaming loop above.
-                grd_block_series = jnp.stack(
-                    grd_blockmean_list[state_label], axis=0,
-                )
+                # its mean over blocks (which the centering in
+                # ``grd_series`` leaves unchanged).
+                grd_block_series = jnp.asarray(grd_series[state_label])
                 grd_tot = grd_block_series.mean(axis=0)
 
                 # Standard errors from the autocorrelation time
