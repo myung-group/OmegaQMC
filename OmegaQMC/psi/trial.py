@@ -17,6 +17,10 @@ optimisation and AFQMC drivers accept.  Supported sources:
   strings, or an ``SCIvector``), given the MO coefficients and the
   active electron count.
 
+For the forces of an RCISD trial, :func:`rcisd_trial_with_response`
+adds the derivatives of the orbitals and CI coefficients with respect
+to the nuclear coordinates.
+
 GCISD (generalized spin orbitals) and coupled-cluster wavefunctions,
 which are not finite determinant expansions, raise an error.
 
@@ -383,3 +387,210 @@ def trial_from_pyscf(obj, coeff_threshold=1e-4, max_ndet=None,
                                  coeff_threshold)
 
     return _build_trial(*dets[:3], mo_coeff, max_ndet, dets[3])
+
+
+def _sqrtm_sym(S):
+    w, v = np.linalg.eigh(S)
+    return (v * np.sqrt(w)) @ v.T
+
+
+def _solve_rcisd(mf, mo_coeff, frozen, conv_tol):
+    """RCISD in the given orbitals; every coefficient, HF one > 0.
+
+    The determinants come in an order that depends only on the
+    numbers of orbitals, so vectors of different geometries can be
+    compared element by element.
+    """
+    from pyscf import ci
+    obj = ci.CISD(mf, frozen=frozen, mo_coeff=mo_coeff)
+    obj.set(conv_tol=conv_tol, max_cycle=200, verbose=0)
+    obj.kernel()
+    if not obj.converged:
+        raise RuntimeError("RCISD did not converge")
+    # |c| > -1 keeps all determinants, also those that vanish
+    coeffs, up, dn, total = _cisd_dets(obj, obj.ci, False, -1.0)
+    coeffs = coeffs * np.sign(coeffs[0])
+    return coeffs / np.sqrt(total), up, dn, float(obj.e_tot)
+
+
+def _rcisd_at(mf, coords, blocks, frozen, conv_tol):
+    """RHF and RCISD at other nuclei, in the gauge of *mf*.
+
+    RCISD does not depend on the choice of orbitals within the
+    frozen, correlated occupied and virtual blocks, but its
+    individual coefficients do.  The orbitals are rotated within
+    each block to the largest overlap with those of *mf*, taken in
+    the Loewdin-orthogonalized AO basis, which makes them and the
+    coefficients smooth functions of the nuclear coordinates.
+
+    Args:
+        mf: Converged RHF at the reference geometry.
+        coords: Nuclear coordinates in Bohr, shape (natm, 3).
+        blocks: (start, stop) MO ranges of the orbital blocks.
+        frozen: Number of frozen occupied orbitals.
+        conv_tol: Energy convergence threshold of RHF and RCISD.
+
+    Returns:
+        (mo_coeff, coeffs, e_tot), coeffs in the order of
+        :func:`_solve_rcisd`.
+    """
+    mol = mf.mol.copy()
+    mol.verbose = 0
+    mol.set_geom_(coords, unit='Bohr')
+    new = mf.copy().reset(mol)
+    new.chkfile = None
+    new.set(conv_tol=conv_tol, conv_tol_grad=np.sqrt(conv_tol),
+            max_cycle=200, verbose=0)
+    new.kernel(dm0=np.asarray(mf.make_rdm1()))
+    if not new.converged:
+        raise RuntimeError("RHF at displaced nuclei did not converge")
+    C0, C = np.asarray(mf.mo_coeff), np.array(new.mo_coeff)
+    M = (C.T @ _sqrtm_sym(mol.intor('int1e_ovlp'))
+         @ _sqrtm_sym(mf.mol.intor('int1e_ovlp')) @ C0)
+    for a, b in blocks:
+        if a == b:
+            continue
+        u, s, vt = np.linalg.svd(M[a:b, a:b])
+        if s[-1] < 0.7:
+            raise RuntimeError(
+                "the orbitals at displaced nuclei do not match the "
+                f"reference ones (overlap {s[-1]:.2f}); use a "
+                "smaller step")
+        C[:, a:b] = C[:, a:b] @ (u @ vt)
+    coeffs, _, _, e_tot = _solve_rcisd(new, C, frozen, conv_tol)
+    return C, coeffs, e_tot
+
+
+def _ao_rotation_generators(mol):
+    """dD/dtheta of the AO rotation about x, y, z; (3, nao, nao).
+
+    A molecule rotated by a small angle theta about an axis has the
+    MO coefficients ``C + theta * generator @ C``.
+    """
+    from pyscf.symm import Dmatrix
+    from scipy.linalg import block_diag, logm
+    from scipy.spatial.transform import Rotation
+    ang = 0.1       # any angle: the logarithm is exact
+    gens = []
+    for axis in np.eye(3):
+        # Rows of c: the rotated Cartesian axes
+        c = Rotation.from_rotvec(ang * axis).as_matrix().T
+        abc = Dmatrix.get_euler_angles(np.eye(3), c)
+        mats = []
+        for ib in range(mol.nbas):
+            L = mol.bas_angular(ib)
+            if mol.cart and L > 1:
+                raise NotImplementedError(
+                    "Cartesian d and higher functions")
+            D = Dmatrix.Dmatrix(L, *abc, reorder_p=True)
+            mats += [np.real(logm(D)) / ang] * mol.bas_nctr(ib)
+        gens.append(block_diag(*mats))
+    return np.array(gens)
+
+
+def _rigid_and_internal(coords):
+    """Split nuclear displacements into rigid and internal parts.
+
+    Args:
+        coords: Nuclear coordinates, shape (natm, 3).
+
+    Returns:
+        rot: shape (3, 3 natm); ``rot @ u`` is the rotation vector
+            contained in the displacement ``u`` (least squares).
+        modes: Orthonormal displacements without translation or
+            rotation, shape (n_internal, 3 natm).
+    """
+    n = len(coords)
+    x = coords - coords.mean(axis=0)
+    trans = np.tile(np.eye(3), (n, 1))
+    turn = np.stack([np.cross(e, x).reshape(-1) for e in np.eye(3)],
+                    axis=1)
+    rigid = np.hstack([trans, turn])
+    u, s, _ = np.linalg.svd(rigid)
+    rank = int(np.sum(s > 1e-6 * s[0]))
+    return np.linalg.pinv(rigid, rcond=1e-6)[3:], u[:, rank:].T
+
+
+def rcisd_trial_with_response(mf, frozen=0, coeff_threshold=1e-3,
+                              response_threshold=None, step=2e-3,
+                              conv_tol=1e-12):
+    """RCISD ``trial`` dict that carries its nuclear response.
+
+    Next to the entries of :func:`trial_from_pyscf` the dict holds
+    the derivatives of the MO and CI coefficients with respect to
+    the nuclear coordinates.  With them the VMC forces
+    (``mo_relax=True``) are those of a trial wave function rebuilt
+    at every geometry: RHF orbitals, an RCISD expansion in them, and
+    a fixed list of determinants.  The Jastrow factor stays fixed.
+
+    The derivatives are central differences of RHF and RCISD along
+    the internal displacements only.  Under a translation or
+    rotation the coefficients follow the molecule rigidly, which is
+    imposed exactly, so that the net force and torque of the trial
+    vanish.  See :func:`_rcisd_at` for the choice of orbitals within
+    the frozen, occupied and virtual blocks.
+
+    Args:
+        mf: Converged ``pyscf.scf.RHF`` of a closed-shell molecule.
+        frozen: Number of frozen (lowest) occupied orbitals.
+        coeff_threshold: Keep a determinant if ``|c|`` exceeds this
+            in the normalized RCISD vector.
+        response_threshold: Keep it also if the norm of its
+            derivative over all nuclear coordinates (1/Bohr) exceeds
+            this.  Such determinants may have ``c = 0`` by symmetry.
+            Default: 10 times *coeff_threshold*.
+        step: Displacement of the central differences, in Bohr, along
+            a normalized direction of all nuclei.
+        conv_tol: Energy convergence threshold of RHF and RCISD.
+
+    Returns:
+        dict: The entries of :func:`trial_from_pyscf` and
+
+        - ``mo_coeff_resp``: np.ndarray, (natm, 3, nao, nmo).
+        - ``ci_coeffs_resp``: np.ndarray, (natm, 3, ndet).
+        - ``e_tot``: RCISD total energy, all determinants.
+    """
+    mo_occ = np.asarray(mf.mo_occ)
+    if mo_occ.ndim != 1 or not np.all((mo_occ == 0) | (mo_occ == 2)):
+        raise NotImplementedError("only closed-shell RHF references")
+    if not isinstance(frozen, (int, np.integer)):
+        raise TypeError("frozen must be the number of lowest occupied "
+                        f"orbitals, got {frozen!r}")
+    if response_threshold is None:
+        response_threshold = 10 * coeff_threshold
+    C0 = np.asarray(mf.mo_coeff)
+    nocc, nmo = int(np.count_nonzero(mo_occ)), C0.shape[1]
+    blocks = ((0, frozen), (frozen, nocc), (nocc, nmo))
+    c, up, dn, e_tot = _solve_rcisd(mf, C0, frozen, conv_tol)
+
+    coords = np.asarray(mf.mol.atom_coords())
+    natm = len(coords)
+    rot, modes = _rigid_and_internal(coords)
+    # Rigid part: dC = generator @ C, dc = 0
+    gen = np.einsum('kpq,qm->kpm', _ao_rotation_generators(mf.mol), C0)
+    dC = np.einsum('kx,kpm->xpm', rot, gen)
+    dc = np.zeros((3 * natm, len(c)))
+    for u in modes:
+        Cp, cp, _ = _rcisd_at(mf, coords + step * u.reshape(-1, 3),
+                              blocks, frozen, conv_tol)
+        Cm, cm, _ = _rcisd_at(mf, coords - step * u.reshape(-1, 3),
+                              blocks, frozen, conv_tol)
+        dC += np.multiply.outer(u, (Cp - Cm) / (2 * step))
+        dc += np.multiply.outer(u, (cp - cm) / (2 * step))
+
+    size = np.maximum(np.abs(c) / coeff_threshold,
+                      np.linalg.norm(dc, axis=0) / response_threshold)
+    # The slack keeps spin-exchanged pairs together
+    keep = np.nonzero(size > 1 - 1e-6)[0]
+    keep = keep[np.argsort(-np.abs(c[keep]), kind='stable')]
+    return {
+        'ci_coeffs': jnp.asarray(c[keep]),
+        'occ_up': jnp.asarray(up[keep], dtype=jnp.int32),
+        'occ_dn': jnp.asarray(dn[keep], dtype=jnp.int32),
+        'ndet': len(keep),
+        'mo_coeff': C0,
+        'ci_weight': float(np.sum(c[keep] ** 2)),
+        'mo_coeff_resp': dC.reshape(natm, 3, *C0.shape),
+        'ci_coeffs_resp': dc[:, keep].reshape(natm, 3, -1),
+        'e_tot': e_tot,
+    }

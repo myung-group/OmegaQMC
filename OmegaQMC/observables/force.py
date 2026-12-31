@@ -276,17 +276,21 @@ def vmc_gto_gradients(
         ``'scheme1'`` (MO-based) or ``'scheme2'``
         (distance-based) space-warping redistribution.
     mo_relax : bool, optional
-        Enable CPHF MO-relaxation correction.
+        Enable the orbital-response correction: CPHF, or the
+        orbital and CI response of a multi-determinant trial.
         Default ``False``.
     local_energy_ke_C : callable, optional
         KE as a function of MO coefficients (for CPHF).
     log_trial_wavefunction_C : callable, optional
         log|ψ| as a function of MO coefficients.
-    C0 : jnp.ndarray, optional
-        Reference MO coefficient matrix.
+    C0 : jnp.ndarray or dict, optional
+        Reference MO coefficient matrix.  For a
+        multi-determinant trial, the dict of the MO (``'mo'``)
+        and CI (``'ci'``) coefficients.
     mo1s : jnp.ndarray, optional
         Orbital response tensors from CPHF,
-        shape ``(natom, 3, nao, nocc)``.
+        shape ``(natom, 3, nao, nocc)``.  For a dict *C0*, a
+        dict of arrays with the leading axes ``(natom, 3)``.
     num_nuc : int, optional
         Number of nuclei (required when *mo_relax*
         is ``True``).
@@ -399,7 +403,28 @@ def vmc_gto_gradients(
             log_trial_wavefunction, argnums=(0, 1),
         )(e_pos, nuc_crds, params_corr)
 
-    if mo_relax:
+    if mo_relax and isinstance(C0, dict):
+        # Many coefficients but few outputs: one reverse-mode
+        # gradient, contracted with the response.
+        def _contract_response(g):
+            return sum(jnp.tensordot(mo1s[k], g[k], axes=g[k].ndim)
+                       for k in C0)
+
+        @jax.jit
+        def _grad_fn_ke_mo(e_pos):
+            """dE_ke/dC · dC/dR, orbital and CI coefficients."""
+            return _contract_response(jax.grad(
+                local_energy_ke_C, argnums=3,
+            )(e_pos, nuc_crds, params_corr, C0))
+
+        @jax.jit
+        def _grad_fn_logpsi_mo(e_pos):
+            """dlog|ψ|/dC · dC/dR, orbital and CI coefficients."""
+            return _contract_response(jax.grad(
+                log_trial_wavefunction_C, argnums=3,
+            )(e_pos, nuc_crds, params_corr, C0))
+
+    elif mo_relax:
         @jax.jit
         def _grad_fn_ke_mo(e_pos):
             """dE_ke/dC · dC/dR via JVP."""

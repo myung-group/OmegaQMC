@@ -1310,178 +1310,132 @@ class _PsiGTO:
             )
 
         if self.trial is not None:
-            mo_coeff_full = self.mo_coeff_full
-            ci_coeffs = self.ci_coeffs
-            occ_up = self.occ_up
-            occ_dn = self.occ_dn
+            C_trial = {'mo': self.mo_coeff_full, 'ci': self.ci_coeffs}
+            # Many determinants share an alpha or a beta string, so
+            # each distinct string is evaluated once.
+            occ_a, str_a = np.unique(
+                np.asarray(self.occ_up), axis=0, return_inverse=True)
+            occ_b, str_b = np.unique(
+                np.asarray(self.occ_dn), axis=0, return_inverse=True)
+            occ_a, occ_b = jnp.asarray(occ_a), jnp.asarray(occ_b)
+            str_a = jnp.asarray(str_a.reshape(-1))
+            str_b = jnp.asarray(str_b.reshape(-1))
+            n_str_a, n_str_b = len(occ_a), len(occ_b)
             cgs_sph_vgl = self.cgs_sph_vgl
 
+            def _combine(sign_a, logdet_a, sign_b, logdet_b, ci):
+                """log|psi| and the determinant weights (sum 1).
+
+                Linear in *ci*, so a determinant whose coefficient
+                is zero (by symmetry, say) still has a derivative
+                with respect to it.
+                """
+                log_dets = logdet_a[str_a] + logdet_b[str_b]
+                logmax = jax.lax.stop_gradient(jnp.max(log_dets))
+                terms = ci * sign_a[str_a] * sign_b[str_b] \
+                    * jnp.exp(log_dets - logmax)
+                total = jnp.sum(terms)
+                return jnp.log(jnp.abs(total)) + logmax, \
+                    terms / total
+
             @jax.jit
-            def log_slater_multidet(elec_crds, nuc_crds):
-                """Multi-determinant Slater using log-sum-exp."""
+            def log_slater_multidet_C(elec_crds, nuc_crds, C):
+                """Multi-determinant log|psi| for explicit C.
+
+                ``C`` holds the MO coefficients ``'mo'``, shape
+                (nao, nmo), and CI coefficients ``'ci'``, (ndet,).
+                """
                 ao_val, _ = jax.vmap(
                     cgs_sph_get, in_axes=(0, None)
                 )(elec_crds, nuc_crds)
-                mo_val = jnp.einsum(
-                    'ena,am->em', ao_val, mo_coeff_full
-                )
-                mo_alpha = mo_val[::2, :]
-                mo_beta = mo_val[1::2, :]
+                mo_val = jnp.einsum('ena,am->em', ao_val, C['mo'])
 
-                def eval_one_det(occ_a, occ_b):
-                    sign_a, logdet_a = jnp.linalg.slogdet(
-                        mo_alpha[:, occ_a]
-                    )
-                    sign_b, logdet_b = jnp.linalg.slogdet(
-                        mo_beta[:, occ_b]
-                    )
-                    return sign_a, logdet_a, sign_b, logdet_b
+                def dets(M, occ):
+                    return jnp.linalg.slogdet(
+                        jnp.moveaxis(M[:, occ], 1, 0))
 
-                signs_a, logdets_a, signs_b, logdets_b = \
-                    jax.vmap(eval_one_det)(occ_up, occ_dn)
-
-                log_abs_dets = logdets_a + logdets_b
-                phase_signs = (
-                    signs_a * signs_b
-                    * jnp.sign(ci_coeffs)
-                )
-                log_abs_ci = jnp.log(jnp.abs(ci_coeffs))
-                log_contributions = log_abs_ci + log_abs_dets
-                logmax = jnp.max(log_contributions)
-                sum_val = jnp.sum(
-                    phase_signs
-                    * jnp.exp(log_contributions - logmax)
-                )
-                return jnp.log(jnp.abs(sum_val)) + logmax
+                return _combine(*dets(mo_val[::2], occ_a),
+                                *dets(mo_val[1::2], occ_b),
+                                C['ci'])[0]
 
             @jax.jit
-            def log_slater_multidet_analytic(
-                elec_crds, nuc_crds,
+            def log_slater_multidet_analytic_C(
+                elec_crds, nuc_crds, C,
             ):
                 """Analytical (log|ψ|, ∇_e, ∇²_e) for multi-det.
 
                 Returns ``(log_val, grad_e, lap_e)`` with shapes
-                ``()``, ``(n_e, 3)``, ``(n_e,)``.  Closed form
-                via the per-determinant Slater identity plus
-                the log-Laplacian reduction
+                ``()``, ``(n_e, 3)``, ``(n_e,)``; ``C`` is that of
+                :func:`log_slater_multidet_C`.  Closed form via
+                the Slater identity for each distinct alpha and
+                beta string plus the log-Laplacian reduction
                 ``∇² log f = ∇²f / f − |∇f / f|²`` applied to
-                ``ψ = Σ_d c_d |D_a^d| |D_b^d|``.
+                ``ψ = Σ_d c_d D_a^d D_b^d``.
 
-                For each determinant ``d`` and each spin block
-                ``σ ∈ {a, b}``, the inverse Slater matrix
-                ``A_σ^d = inv(S_σ^d)`` is contracted with the
-                MO grad and Laplacian to give
-                ``Γ_σ^d`` and ``ℓ_σ^d`` (per-electron, intra-
-                block).  Signed log-sum-exp weights
-                ``w_d = sign(A_d) · exp(log|A_d| − logmax) /
-                sum_v`` (summing to 1) give
+                For each string ``s`` the inverse Slater matrix is
+                contracted with the MO gradient and Laplacian to
+                ``Γ_s = ∇D_s / D_s`` and ``q_s = ∇²D_s / D_s`` per
+                electron.  With the signed weights
+                ``w_d = c_d D_a^d D_b^d / ψ``, summed over the
+                determinants that contain ``s`` to ``W_s``,
 
-                  ∇log|ψ|  = Σ_d w_d · Γ_σ^d[i_e]
-                  ∇²log|ψ| = Σ_d w_d · (|Γ_σ^d[i_e]|² + ℓ_σ^d
-                             [i_e])  − |∇log|ψ||²
-
-                where ``i_e`` is the intra-block electron index
-                of electron ``e`` (``e // 2`` for either spin).
+                  ∇log|ψ|  = Σ_s W_s Γ_s
+                  ∇²log|ψ| = Σ_s W_s q_s − |∇log|ψ||²
                 """
                 ao_val, ao_grad, ao_lap = jax.vmap(
                     cgs_sph_vgl, in_axes=(0, None),
                 )(elec_crds, nuc_crds)
-                mo_val = jnp.einsum(
-                    'ena,am->em', ao_val, mo_coeff_full,
-                )
+                mo_val = jnp.einsum('ena,am->em', ao_val, C['mo'])
                 mo_grad = jnp.einsum(
-                    'enax,am->emx',
-                    ao_grad, mo_coeff_full,
-                )
-                mo_lap = jnp.einsum(
-                    'ena,am->em', ao_lap, mo_coeff_full,
-                )
-                mo_alpha = mo_val[::2, :]
-                mo_beta = mo_val[1::2, :]
-                mog_alpha = mo_grad[::2, :, :]
-                mog_beta = mo_grad[1::2, :, :]
-                mol_alpha = mo_lap[::2, :]
-                mol_beta = mo_lap[1::2, :]
+                    'enax,am->emx', ao_grad, C['mo'])
+                mo_lap = jnp.einsum('ena,am->em', ao_lap, C['mo'])
 
-                def per_det_block(M, G, L, occ):
-                    S = M[:, occ]
-                    Gd = G[:, occ, :]
-                    Ld = L[:, occ]
-                    sign_d, logdet_d = jnp.linalg.slogdet(S)
-                    A = jnp.linalg.inv(S)
-                    Gamma = jnp.einsum('ji,ijx->ix', A, Gd)
-                    ell = (
-                        jnp.einsum('ji,ij->i', A, Ld)
-                        - jnp.sum(Gamma * Gamma, axis=-1)
-                    )
-                    return sign_d, logdet_d, Gamma, ell
+                def strings(M, G, L, occ):
+                    def one(o):
+                        S = M[:, o]
+                        A = jnp.linalg.inv(S)
+                        return (*jnp.linalg.slogdet(S),
+                                jnp.einsum('ji,ijx->ix', A, G[:, o]),
+                                jnp.einsum('ji,ij->i', A, L[:, o]))
+                    return jax.vmap(one)(occ)
 
-                def per_det(occ_a, occ_b):
-                    sa, la, Ga, ea = per_det_block(
-                        mo_alpha, mog_alpha, mol_alpha, occ_a,
-                    )
-                    sb, lb, Gb, eb = per_det_block(
-                        mo_beta, mog_beta, mol_beta, occ_b,
-                    )
-                    return sa, la, Ga, ea, sb, lb, Gb, eb
-
-                (signs_a, logdets_a, Gamma_a, ell_a,
-                 signs_b, logdets_b, Gamma_b, ell_b) = \
-                    jax.vmap(per_det)(occ_up, occ_dn)
-                # Shapes: signs_*, logdets_* — (ndet,);
-                #         Gamma_a — (ndet, n_α, 3);
-                #         ell_a   — (ndet, n_α);
-                #         likewise for beta.
-
-                log_abs_dets = logdets_a + logdets_b
-                phase_signs = (
-                    signs_a * signs_b
-                    * jnp.sign(ci_coeffs)
-                )
-                log_abs_ci = jnp.log(jnp.abs(ci_coeffs))
-                log_contributions = log_abs_ci + log_abs_dets
-                logmax = jnp.max(log_contributions)
-                shifted = phase_signs * jnp.exp(
-                    log_contributions - logmax,
-                )
-                sum_val = jnp.sum(shifted)
-                log_val = jnp.log(jnp.abs(sum_val)) + logmax
-                w = shifted / sum_val   # signed weights, Σ = 1
-
-                # Per-electron weighted reduction over dets.
-                # grad_α[i, x]   = Σ_d w[d] · Gamma_a[d, i, x]
-                # second_α[i]    = Σ_d w[d] · (|Γ|² + ℓ)
-                # lap_α[i]       = second_α[i] − |grad_α[i]|²
-                grad_a = jnp.einsum('d,dix->ix', w, Gamma_a)
-                grad_b = jnp.einsum('d,dix->ix', w, Gamma_b)
-                gsq_a = jnp.sum(Gamma_a * Gamma_a, axis=-1)
-                gsq_b = jnp.sum(Gamma_b * Gamma_b, axis=-1)
-                second_a = jnp.einsum(
-                    'd,di->i', w, gsq_a + ell_a,
-                )
-                second_b = jnp.einsum(
-                    'd,di->i', w, gsq_b + ell_b,
-                )
-                lap_a = second_a - jnp.sum(
-                    grad_a * grad_a, axis=-1,
-                )
-                lap_b = second_b - jnp.sum(
-                    grad_b * grad_b, axis=-1,
-                )
+                sign_a, logdet_a, Gamma_a, q_a = strings(
+                    mo_val[::2], mo_grad[::2], mo_lap[::2], occ_a)
+                sign_b, logdet_b, Gamma_b, q_b = strings(
+                    mo_val[1::2], mo_grad[1::2], mo_lap[1::2], occ_b)
+                log_val, w = _combine(
+                    sign_a, logdet_a, sign_b, logdet_b, C['ci'])
 
                 n_e = elec_crds.shape[0]
-                grad_e = jnp.zeros(
-                    (n_e, 3), dtype=elec_crds.dtype,
-                )
-                grad_e = grad_e.at[::2].set(grad_a)
-                grad_e = grad_e.at[1::2].set(grad_b)
-                lap_e = jnp.zeros(
-                    (n_e,), dtype=elec_crds.dtype,
-                )
-                lap_e = lap_e.at[::2].set(lap_a)
-                lap_e = lap_e.at[1::2].set(lap_b)
+                grad_e = jnp.zeros((n_e, 3), dtype=elec_crds.dtype)
+                lap_e = jnp.zeros((n_e,), dtype=elec_crds.dtype)
+                for spin, string, n_str, Gamma, q in (
+                    (0, str_a, n_str_a, Gamma_a, q_a),
+                    (1, str_b, n_str_b, Gamma_b, q_b),
+                ):
+                    W = jnp.zeros(n_str, w.dtype).at[string].add(w)
+                    grad = jnp.einsum('s,six->ix', W, Gamma)
+                    grad_e = grad_e.at[spin::2].set(grad)
+                    lap_e = lap_e.at[spin::2].set(
+                        W @ q - jnp.sum(grad * grad, axis=-1))
                 return log_val, grad_e, lap_e
 
+            @jax.jit
+            def log_slater_multidet(elec_crds, nuc_crds):
+                """Multi-determinant log|psi| of the trial."""
+                return log_slater_multidet_C(
+                    elec_crds, nuc_crds, C_trial)
+
+            @jax.jit
+            def log_slater_multidet_analytic(elec_crds, nuc_crds):
+                """Analytical (log|ψ|, ∇_e, ∇²_e) of the trial."""
+                return log_slater_multidet_analytic_C(
+                    elec_crds, nuc_crds, C_trial)
+
+            self._log_slater_det_C = log_slater_multidet_C
+            self._log_slater_det_analytic_C = (
+                log_slater_multidet_analytic_C
+            )
             self._log_slater = log_slater_multidet
             self._log_slater_analytic = (
                 log_slater_multidet_analytic
@@ -2257,7 +2211,12 @@ class _PsiGTO:
         def log_trial_wavefunction_C(
             elec_crds, nuc_crds, curr_params, C
         ):
-            """Trial wavefunction with explicit MO coefficients."""
+            """Trial wavefunction with explicit coefficients.
+
+            ``C`` holds the occupied MO coefficients, or for a
+            multi-determinant trial the dict of
+            ``log_slater_multidet_C``.
+            """
             ln_slater = _log_slater_det_C(
                 elec_crds, nuc_crds, C
             )
@@ -2322,23 +2281,11 @@ class _PsiGTO:
             ``C`` via :func:`_slater_det_assemble`.
             """
             p_flat_shape = elec_crds.shape
-            if trial is None:
-                _, g_s, L_s = _log_slater_det_analytic_C(
-                    elec_crds, nuc_crds, C,
-                )
-                grad_flat = g_s.reshape(-1)
-                lap_total = jnp.sum(L_s)
-            else:
-                def _slater_flat(p):
-                    return _log_slater_det_C(
-                        p.reshape(p_flat_shape),
-                        nuc_crds, C,
-                    )
-                lap_s, grad_s = laplacian_linearize(
-                    _slater_flat
-                )(elec_crds.flatten())
-                grad_flat = grad_s
-                lap_total = lap_s
+            _, g_s, L_s = _log_slater_det_analytic_C(
+                elec_crds, nuc_crds, C,
+            )
+            grad_flat = g_s.reshape(-1)
+            lap_total = jnp.sum(L_s)
 
             if "J1_pade" in curr_params:
                 g, L = _J1_pade_vgl(
@@ -2467,9 +2414,7 @@ class _PsiGTO:
             ``_J{1,2}_pade_vgl`` helpers; B-spline J1/J2 via
             the matching ``_J{1,2}_bspline*_vgl`` helpers;
             J3_eeI via :func:`J3_eeI_vgl`.  All paths are now
-            closed-form; the only remaining
-            ``laplacian_linearize`` site is the multi-determinant
-            Slater fallback (``trial is not None``).
+            closed-form, single- and multi-determinant.
           * ``_local_energy_ke_hessian`` — the prior
             ``jax.hessian(_log_psi_flat)`` kernel, retained
             verbatim for regression and debug.

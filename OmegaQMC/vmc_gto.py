@@ -757,12 +757,26 @@ class _VMCDriverGTO:
         self.enr_nn = local_energy_nn(nuc_crds)
         self.grd_nn = jax.grad(local_energy_nn)(nuc_crds)
 
-        # Compute CPHF orbital response (if enabled)
+        # Orbital response (if enabled): from CPHF, or the orbital
+        # and CI response that a multi-determinant trial carries
         if mo_relax:
             log_trial_wavefunction_C, local_energy_ke_C = C_fns
-            nocc = jnp.count_nonzero(jnp.array(mf.mo_occ) > 0)
-            mo1s = compute_orbital_response(mf)  # (natm, 3, nao, nocc)
-            C0 = jnp.array(mf.mo_coeff[:, :nocc])
+            if trial is None:
+                nocc = jnp.count_nonzero(jnp.array(mf.mo_occ) > 0)
+                # (natm, 3, nao, nocc)
+                mo1s = compute_orbital_response(mf)
+                C0 = jnp.array(mf.mo_coeff[:, :nocc])
+            else:
+                C0 = {'mo': jnp.asarray(trial['mo_coeff']),
+                      'ci': jnp.asarray(trial['ci_coeffs'])}
+                mo1s = {'mo': jnp.asarray(trial['mo_coeff_resp']),
+                        'ci': jnp.asarray(trial['ci_coeffs_resp'])}
+                for k, v in C0.items():
+                    if mo1s[k].shape != (num_nuc, 3, *v.shape):
+                        raise ValueError(
+                            f"trial response '{k}' has shape "
+                            f"{mo1s[k].shape}, expected "
+                            f"{(num_nuc, 3, *v.shape)}")
 
         # --- Build batched gradient function ---
         _mo_kw = {}
@@ -1797,15 +1811,18 @@ def get_vmc_gto_func(mf,
         term is dropped, as the bare one is (see
         :func:`OmegaQMC.observables.force.vmc_gto_gradients`).
         The value used is recorded in the ``mo_relax`` attribute
-        of ``<prefix>.grd.h5``.  Disabled for multi-determinant
-        trials (*trial*).
+        of ``<prefix>.grd.h5``.  A multi-determinant *trial* must
+        carry the derivatives of its orbitals and CI coefficients
+        (:func:`OmegaQMC.psi.trial.rcisd_trial_with_response`),
+        which then take the place of the CPHF ones; without them
+        the option is disabled with a warning.
     trial : dict or None, optional
         Multi-Slater-determinant trial wave function, as produced
         by :func:`OmegaQMC.psi.trial.trial_from_pyscf` (CASSCF,
         CASCI, FCI, selected CI or CISD, on restricted or UHF
         orbitals).  ``None`` (default) uses the HF determinant in
-        ``mf``.  MO relaxation is disabled for multi-determinant
-        trials.
+        ``mf``.  For the response terms of the forces see
+        *mo_relax*.
     jastrow_config : dict or None, optional
         Cutoff radii for B-spline Jastrow factors.
         Example::
@@ -1875,10 +1892,11 @@ def get_vmc_gto_func(mf,
     ofname_grd = prefix + ".grd.h5"
     fname_stop = prefix + ".STOP"
 
-    if trial is not None and mo_relax:
+    if trial is not None and mo_relax and not (
+            'mo_coeff_resp' in trial and 'ci_coeffs_resp' in trial):
         warnings.warn(
-            "MO relaxation is not supported with "
-            "multi-determinant trials. "
+            "The multi-determinant trial has no orbital and CI "
+            "response (see rcisd_trial_with_response). "
             "Disabling mo_relax.",
             stacklevel=2)
         mo_relax = False
